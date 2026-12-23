@@ -17,6 +17,7 @@ import numpy.typing as npt
 FloatArray = npt.NDArray[np.float64]
 
 SEASON = 7
+MIN_HISTORY_DAYS = 3 * SEASON  # what Holt-Winters needs to start
 
 
 class Forecaster(Protocol):
@@ -77,8 +78,8 @@ class HoltWinters:
         return level, trend, seasonal, sse
 
     def fit(self, history: FloatArray) -> None:
-        if len(history) < 3 * SEASON:
-            raise ValueError(f"need at least {3 * SEASON} observations")
+        if len(history) < MIN_HISTORY_DAYS:
+            raise ValueError(f"need at least {MIN_HISTORY_DAYS} observations")
         best_sse = np.inf
         for alpha in self.alpha_grid:
             for beta in self.beta_grid:

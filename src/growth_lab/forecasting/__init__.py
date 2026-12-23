@@ -8,6 +8,7 @@ seasonal-naive out-of-sample — models must earn their complexity.
 from growth_lab.forecasting.backtest import BacktestResult, rolling_origin_backtest
 from growth_lab.forecasting.hierarchy import HierarchicalForecast, bottom_up_forecast
 from growth_lab.forecasting.models import (
+    MIN_HISTORY_DAYS,
     BoostedStumpsForecaster,
     Forecaster,
     HoltWinters,
@@ -15,6 +16,7 @@ from growth_lab.forecasting.models import (
 )
 
 __all__ = [
+    "MIN_HISTORY_DAYS",
     "BacktestResult",
     "BoostedStumpsForecaster",
     "Forecaster",
