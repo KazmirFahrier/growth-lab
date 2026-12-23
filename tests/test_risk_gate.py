@@ -11,12 +11,13 @@ import pytest
 from growth_lab.causal._regression import add_intercept, fit_logistic, sigmoid
 from growth_lab.risk import (
     auc,
-    brier_score,
+    calibration_gate,
     cost_optimal_threshold,
     expected_calibration_error,
     isolation_forest_detector,
     mad_residual_detector,
     population_stability_index,
+    reliability_curve,
 )
 from growth_lab.simulator.scenarios import daily_series, fraud_transactions
 
@@ -71,11 +72,28 @@ def test_fraud_model_discriminates(fraud_split) -> None:  # type: ignore[no-unty
 
 def test_fraud_model_is_calibrated(fraud_split) -> None:  # type: ignore[no-untyped-def]
     s, half, probs = fraud_split
-    ece = expected_calibration_error(s.is_fraud[half:], probs)
-    assert ece < 0.02, f"ECE {ece:.4f}: probabilities cannot be trusted for thresholds"
-    # and strictly better than the lazy constant-base-rate predictor
-    base = np.full(len(probs), s.is_fraud[:half].mean())
-    assert brier_score(s.is_fraud[half:], probs) < brier_score(s.is_fraud[half:], base)
+    gate = calibration_gate(s.is_fraud[half:], probs, base_rate=float(s.is_fraud[:half].mean()))
+    assert gate.passed, f"probabilities cannot be trusted for thresholds: {gate}"
+
+
+def test_calibration_gate_refuses_inflated_and_empty_probabilities(fraud_split) -> None:  # type: ignore[no-untyped-def]
+    """Both of these meet an absolute limit of ECE < 0.02."""
+    s, half, probs = fraud_split
+    labels = s.is_fraud[half:]
+    base_rate = float(s.is_fraud[:half].mean())
+    inflated = np.clip(1.6 * probs, 0.0, 1.0)
+    constant = np.full(len(probs), base_rate)
+    for probabilities in (inflated, constant):
+        assert expected_calibration_error(labels, probabilities, strategy="uniform") < 0.02
+        assert not calibration_gate(labels, probabilities, base_rate).passed
+
+
+def test_reliability_curve_uses_every_case() -> None:
+    labels = np.array([True, True, False, False])
+    for probabilities in (np.array([1.0, 1.0, 0.0, 0.0]), np.full(4, 0.5)):
+        for strategy in ("quantile", "uniform"):
+            bins = reliability_curve(labels, probabilities, strategy=strategy)
+            assert sum(b.count for b in bins) == 4
 
 
 def test_cost_threshold_matches_theory(fraud_split) -> None:  # type: ignore[no-untyped-def]

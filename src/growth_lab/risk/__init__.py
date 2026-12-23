@@ -13,10 +13,12 @@ from growth_lab.risk.anomaly import (
     mad_residual_detector,
 )
 from growth_lab.risk.calibration import (
+    CalibrationGate,
     ReliabilityBin,
     ThresholdChoice,
     auc,
     brier_score,
+    calibration_gate,
     cost_optimal_threshold,
     expected_calibration_error,
     reliability_curve,
@@ -26,6 +28,7 @@ from growth_lab.risk.drift import PSI_ALARM, PSI_WATCH, DriftReport, population_
 __all__ = [
     "PSI_ALARM",
     "PSI_WATCH",
+    "CalibrationGate",
     "DriftReport",
     "IsolationForest",
     "ReliabilityBin",
@@ -33,6 +36,7 @@ __all__ = [
     "ThresholdChoice",
     "auc",
     "brier_score",
+    "calibration_gate",
     "cost_optimal_threshold",
     "decompose",
     "expected_calibration_error",

@@ -3,12 +3,17 @@
 A fraud model that ranks well but reports miscalibrated probabilities will
 set wrong review thresholds and misprice risk. Calibration is a deployment
 gate here, not a nice-to-have.
+
+Bins hold equal numbers of cases by default. With a 3% base rate, equal-width
+bins put almost every case into the first one and hide errors where the
+decisions are made. The gate judges the error relative to the base rate and
+asks for a better Brier score than always predicting that rate.
 """
 
 from __future__ import annotations
 
-import itertools
 from dataclasses import dataclass
+from typing import Literal
 
 import numpy as np
 import numpy.typing as npt
@@ -49,12 +54,24 @@ class ReliabilityBin:
 
 
 def reliability_curve(
-    labels: BoolArray, probabilities: FloatArray, n_bins: int = 10
+    labels: BoolArray,
+    probabilities: FloatArray,
+    n_bins: int = 10,
+    strategy: Literal["quantile", "uniform"] = "quantile",
 ) -> tuple[ReliabilityBin, ...]:
-    edges = np.linspace(0.0, 1.0, n_bins + 1)
+    """Mean prediction against observed rate per bin. Every case falls into
+    exactly one bin, a probability of 1.0 included. Tied probabilities stay
+    together, so heavily tied scores can give fewer than `n_bins` bins."""
+    if len(probabilities) == 0 or len(labels) != len(probabilities):
+        raise ValueError("labels and probabilities must be non-empty and equally long")
+    if strategy == "quantile":
+        inner = np.unique(np.quantile(probabilities, np.linspace(0.0, 1.0, n_bins + 1)[1:-1]))
+    else:
+        inner = np.linspace(0.0, 1.0, n_bins + 1)[1:-1]
+    assigned = np.searchsorted(inner, probabilities, side="right")
     bins = []
-    for lo, hi in itertools.pairwise(edges):
-        mask = (probabilities >= lo) & (probabilities < hi)
+    for index in range(len(inner) + 1):
+        mask = assigned == index
         if not mask.any():
             continue
         bins.append(
@@ -68,11 +85,53 @@ def reliability_curve(
 
 
 def expected_calibration_error(
-    labels: BoolArray, probabilities: FloatArray, n_bins: int = 10
+    labels: BoolArray,
+    probabilities: FloatArray,
+    n_bins: int = 10,
+    strategy: Literal["quantile", "uniform"] = "quantile",
 ) -> float:
-    bins = reliability_curve(labels, probabilities, n_bins)
+    bins = reliability_curve(labels, probabilities, n_bins, strategy)
     total = sum(b.count for b in bins)
     return sum((b.count / total) * abs(b.observed_rate - b.mean_predicted) for b in bins)
+
+
+@dataclass(frozen=True)
+class CalibrationGate:
+    """Deployment verdict on a model's probabilities."""
+
+    ece: float
+    relative_ece: float  # ECE divided by the observed rate
+    brier_skill: float  # 1 - Brier / Brier of always predicting `base_rate`
+    passed: bool
+
+
+def calibration_gate(
+    labels: BoolArray,
+    probabilities: FloatArray,
+    base_rate: float,
+    max_relative_ece: float = 0.25,
+) -> CalibrationGate:
+    """Pass only probabilities that are right in size and say something.
+
+    An absolute limit is easy to meet when the event is rare: at a 3% base
+    rate, probabilities that are 1.6 times too high are off by less than 0.02.
+    `base_rate` comes from the training data.
+    """
+    if not 0.0 < base_rate < 1.0:
+        raise ValueError(f"base_rate must be between zero and one: {base_rate}")
+    observed = float(labels.mean())
+    if observed == 0.0:
+        raise ValueError("no positive cases to judge calibration on")
+    ece = expected_calibration_error(labels, probabilities)
+    lazy = brier_score(labels, np.full(len(labels), base_rate))
+    skill = 1.0 - brier_score(labels, probabilities) / lazy
+    relative = ece / observed
+    return CalibrationGate(
+        ece=ece,
+        relative_ece=relative,
+        brier_skill=skill,
+        passed=relative <= max_relative_ece and skill > 0.0,
+    )
 
 
 @dataclass(frozen=True)
