@@ -15,9 +15,13 @@ from statistics import NormalDist
 import numpy as np
 
 from growth_lab.experiments import (
+    ArmCounts,
+    Decision,
+    ExperimentDesign,
     SequentialDesign,
     cuped_adjust,
     cuped_theta,
+    evaluate,
     minimum_detectable_effect,
     obf_boundaries,
     required_n_per_arm,
@@ -79,6 +83,29 @@ def test_peeking_inflates_false_positives() -> None:
     crit = _NORMAL.inv_cdf(0.975)
     fpr = float((np.abs(z) > crit).any(axis=1).mean())
     assert fpr > 0.10, f"peeking inflation not reproduced: {fpr:.4f}"
+
+
+def test_readout_holds_its_false_launch_rate_under_repeated_looks() -> None:
+    """A useless change, five readouts while the test runs. The decision that
+    gets shipped, not only the statistic, must keep its error rate: a two-sided
+    5% test launches a useless change 2.5% of the time."""
+    design = ExperimentDesign("aa", "conversion", baseline_rate=0.10, mde_relative=0.10)
+    n = design.planned_n_per_arm
+    looks = [n * k // 5 for k in range(1, 5)] + [n]
+    steps = np.diff([0, *looks])
+    rng = np.random.default_rng(37)
+    n_sims, launches = 3000, 0
+    for _ in range(n_sims):
+        control = rng.binomial(steps, 0.10).cumsum()
+        treatment = rng.binomial(steps, 0.10).cumsum()
+        for size, x_c, x_t in zip(looks, control, treatment, strict=True):
+            readout = evaluate(design, ArmCounts(size, int(x_c), {}), ArmCounts(size, int(x_t), {}))
+            if readout.decision is not Decision.CONTINUE:
+                launches += readout.decision is Decision.LAUNCH
+                break
+    rate = launches / n_sims
+    se = (0.025 * 0.975 / n_sims) ** 0.5
+    assert rate < 0.025 + 3 * se, f"false launch rate {rate:.4f} over five looks"
 
 
 def test_obf_sequential_controls_false_positives() -> None:

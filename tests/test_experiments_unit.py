@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import dataclasses
+
 import numpy as np
 import pytest
 
@@ -132,6 +134,31 @@ def test_readout_continue_when_underpowered() -> None:
     n = DESIGN.planned_n_per_arm // 10
     readout = _readout(_arm(n, int(n * 0.60), int(n * 0.55)), _arm(n, int(n * 0.61), int(n * 0.55)))
     assert readout.decision is Decision.CONTINUE
+
+
+def test_readout_does_not_launch_on_an_early_significant_look() -> None:
+    """At 40% of the plan with z = 2.6, the old rule order said LAUNCH."""
+    n = int(DESIGN.planned_n_per_arm * 0.4)
+    lift = 2.6 * (2 * 0.6 * 0.4 / n) ** 0.5
+    readout = _readout(
+        _arm(n, int(n * 0.60), int(n * 0.55)), _arm(n, int(n * (0.60 + lift)), int(n * 0.55))
+    )
+    assert readout.primary is not None and readout.primary.significant
+    assert readout.decision is Decision.CONTINUE
+    assert "early look" in readout.reason
+
+
+def test_readout_stops_early_for_harm() -> None:
+    n = int(DESIGN.planned_n_per_arm * 0.4)
+    readout = _readout(_arm(n, int(n * 0.60), int(n * 0.55)), _arm(n, int(n * 0.50), int(n * 0.55)))
+    assert readout.decision is Decision.NO_LAUNCH
+
+
+def test_readout_labels_the_interval_with_its_own_level() -> None:
+    design = dataclasses.replace(DESIGN, alpha=0.10, guardrails=())
+    n = design.planned_n_per_arm
+    readout = evaluate(design, ArmCounts(n, int(n * 0.60), {}), ArmCounts(n, int(n * 0.64), {}))
+    assert "90% CI" in to_markdown(readout)
 
 
 def test_readout_missing_guardrail_counts_raises() -> None:

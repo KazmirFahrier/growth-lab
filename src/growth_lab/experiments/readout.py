@@ -4,13 +4,19 @@ Decision rules are explicit, ordered, and each has a dedicated test:
 
 1. SRM fails                                        -> INVALID
 2. primary significant and negative                 -> NO_LAUNCH
-3. primary significant positive, guardrails cleared -> LAUNCH
-4. underpowered (n < planned)                       -> CONTINUE
+3. planned sample not reached                       -> CONTINUE
+4. primary significant positive, guardrails cleared -> LAUNCH
 5. any guardrail not cleared                        -> NO_LAUNCH (inconclusive blocks)
 6. otherwise                                        -> NO_LAUNCH (powered, no effect)
 
-Note rule 4 before rule 5: an underpowered experiment with an inconclusive
-guardrail should collect more data, not be killed.
+Rule 3 comes before rule 4 on purpose. A readout is opened many times while a
+test runs, and launching on the first significant look would turn a 2.5%
+false-launch rate into about 7% after five looks. Stopping early for a win
+needs the boundaries in `sequential.py`. Stopping early for harm (rule 2)
+stays allowed: its only cost is a good change that waits.
+
+Rule 3 also comes before rule 5: an experiment that is still running with an
+inconclusive guardrail should collect more data, not be killed.
 """
 
 from __future__ import annotations
@@ -112,15 +118,16 @@ def evaluate(design: ExperimentDesign, control: ArmCounts, treatment: ArmCounts)
 
     if primary.significant and primary.estimate < 0:
         decision, reason = Decision.NO_LAUNCH, "primary metric significantly negative"
-    elif primary.significant and guardrails_clear:
-        decision = Decision.LAUNCH
-        reason = "primary metric significantly positive, guardrails clear"
     elif underpowered:
+        early = " (significant so far, but this is an early look)" if primary.significant else ""
         decision, reason = (
             Decision.CONTINUE,
             f"underpowered: {min(control.n, treatment.n)} of "
-            f"{design.planned_n_per_arm} planned units per arm",
+            f"{design.planned_n_per_arm} planned units per arm{early}",
         )
+    elif primary.significant and guardrails_clear:
+        decision = Decision.LAUNCH
+        reason = "primary metric significantly positive, guardrails clear"
     elif not guardrails_clear:
         failed = [g.metric for g in guardrails if not g.passed]
         decision, reason = (
@@ -160,7 +167,8 @@ def to_markdown(readout: Readout) -> str:
         lines += [
             f"## Primary: {d.primary_metric}",
             "",
-            f"- lift: {p.estimate:+.4f} (95% CI [{p.ci_low:+.4f}, {p.ci_high:+.4f}])",
+            f"- lift: {p.estimate:+.4f} "
+            f"({100 * (1 - d.alpha):.4g}% CI [{p.ci_low:+.4f}, {p.ci_high:+.4f}])",
             f"- p-value: {p.p_value:.4f} at alpha={d.alpha}",
             f"- planned n/arm: {d.planned_n_per_arm:,} "
             f"(baseline {d.baseline_rate:.3f}, MDE {d.mde_relative:+.1%})",
