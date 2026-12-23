@@ -14,10 +14,12 @@ from __future__ import annotations
 import os
 import subprocess
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import duckdb
 
-from growth_lab.simulator.generate import SimOutput
+if TYPE_CHECKING:
+    from growth_lab.simulator.generate import SimOutput
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DBT_DIR = Path(os.environ.get("GROWTH_LAB_DBT_DIR", str(REPO_ROOT / "dbt")))
@@ -25,7 +27,7 @@ DB_ENV_VAR = "GROWTH_LAB_DB"
 
 
 def build_warehouse(sim: SimOutput, db_path: Path) -> None:
-    """Create the DuckDB file and land raw + hidden tables."""
+    """Create the DuckDB file and land the raw tables."""
     db_path.parent.mkdir(parents=True, exist_ok=True)
     con = duckdb.connect(str(db_path))
     try:

@@ -28,6 +28,18 @@ training set.
 | `POST /predict` | One churn prediction | API key |
 | `POST /predict/batch` | Up to one thousand predictions | API key |
 
+The model scores customers who are still paying at the end of the observation
+window (60 days after signup, `cutoff_days` on the model card). Requests are
+answered with HTTP `422` when the billing fields contradict each other, when
+`tenure_days` is not that window, and when the last payment is more than 30
+days old, because that customer has already left. One invalid customer
+rejects the whole batch.
+
+Use `churn_probability` to rank customers. `churn_prediction` only says whether
+it is at least 0.5, and with a monthly churn of about 9% that is false for
+everybody. A useful cut comes from the cost of an offer against the value of a
+kept customer (`growth_lab.risk.cost_optimal_threshold`).
+
 Production mode disables interactive API documentation and refuses to start
 unless `GROWTH_LAB_API_KEY` contains at least thirty two characters.
 
@@ -74,6 +86,17 @@ resource, secret, health, and readiness settings.
 Collect JSON logs from standard error. Preserve `request_id`, `route`,
 `status`, and `elapsed_ms` fields. Scrape `/metrics` with the API key and alert
 on sustained HTTP `500` responses, readiness failures, and latency changes.
+Unexpected errors are counted there with status `500`. The matching log line
+has the request ID and the traceback in its `exception` field.
+
+`growth-lab-monitor --db <warehouse> --models <model directory>` checks the
+churn model itself: feature drift and prediction drift of the newest customers
+against the training period, calibration on customers whose outcome is known,
+and with `--max-age-hours` the age of the data. It prints one JSON report and
+exits with code `1` when something needs attention. Run it daily from the
+scheduler that rebuilds the warehouse. It gives no drift verdict on fewer than
+1,000 customers, because small samples differ by chance. It needs the
+warehouse, so run it from the build environment and not from the churn image.
 
 Analytics readiness requires both the DuckDB warehouse and MMM artifact.
 Churn readiness requires a model, feature contract, and model card that agree.
@@ -88,9 +111,10 @@ artifact, churn model, feature contract, and model card are release assets.
 Build them once per release. Publish their checksums beside the image digest.
 Keep the prior release assets until the new release passes its smoke test.
 
-The churn model card records candidate scores from temporal cross validation,
-the selected candidate, and that candidate's final holdout metrics. The final
-holdout is evaluated once and is never used to choose the candidate.
+The churn model card records the observation window, candidate scores from
+temporal cross validation, the selection rule, the selected candidate, and that
+candidate's final holdout metrics. The simplest candidate within one standard
+error of the best is selected. The final holdout is evaluated once and is never used to choose the candidate.
 
 The API opens DuckDB in read only mode for each request. Replace the database
 through an atomic deployment or immutable image update. Never modify the live

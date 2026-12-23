@@ -49,7 +49,16 @@ class JsonFormatter(logging.Formatter):
             value = getattr(record, name, None)
             if value is not None:
                 payload[name] = value
+        if record.exc_info:
+            payload["exception"] = self.formatException(record.exc_info)
         return json.dumps(payload, separators=(",", ":"))
+
+
+def api_key_matches(supplied: str | None, expected: str) -> bool:
+    """Constant-time comparison that also accepts non-ASCII input."""
+    if supplied is None:
+        return False
+    return secrets.compare_digest(supplied.encode("utf-8"), expected.encode("utf-8"))
 
 
 def configure_logging(level: str) -> None:
@@ -115,7 +124,12 @@ class BodyLimitMiddleware:
 
 
 class RuntimeMiddleware(BaseHTTPMiddleware):
-    """Apply request limits, correlation IDs, security headers, and telemetry."""
+    """Apply request limits, correlation IDs, security headers, and telemetry.
+
+    An unexpected exception becomes a 500 here, inside the telemetry, so that
+    failed requests are counted, logged with their traceback, and returned
+    with the same headers as every other response.
+    """
 
     def __init__(self, app: Any, settings: Settings, metrics: RequestMetrics) -> None:
         super().__init__(app)
@@ -130,11 +144,16 @@ class RuntimeMiddleware(BaseHTTPMiddleware):
         request_id = supplied_id if REQUEST_ID.fullmatch(supplied_id) else uuid.uuid4().hex
         request.state.request_id = request_id
         started = time.perf_counter()
-        response = await call_next(request)
+        try:
+            response = await call_next(request)
+        except Exception:
+            self.logger.exception("unhandled request error", extra={"request_id": request_id})
+            response = JSONResponse(
+                status_code=500,
+                content={"error": "INTERNAL_ERROR", "request_id": request_id},
+            )
         elapsed = time.perf_counter() - started
         route = getattr(request.scope.get("route"), "path", "unmatched")
-        if route == "unmatched":
-            route = "unmatched"
         self.metrics.observe(request.method, route, response.status_code, elapsed)
         response.headers["X-Request-ID"] = request_id
         response.headers["X-Content-Type-Options"] = "nosniff"
@@ -222,7 +241,7 @@ def _tool_response(result: ToolResult, request_id: str) -> JSONResponse:
 def _readiness_checks(settings: Settings) -> dict[str, bool]:
     checks = {
         "warehouse": False,
-        "mmm_params": BudgetPlannerTool(settings.mmm_params_path).run(total_daily_budget=1.0).ok,
+        "mmm_params": BudgetPlannerTool(settings.mmm_params_path).is_ready(),
     }
     if settings.db_path.is_file():
         try:
@@ -240,7 +259,6 @@ def _readiness_checks(settings: Settings) -> dict[str, bool]:
 def create_app(settings: Settings | None = None) -> FastAPI:
     runtime = settings or Settings.from_env()
     configure_logging(runtime.log_level)
-    logger = logging.getLogger("growth_lab.service")
     metrics = RequestMetrics()
     app = FastAPI(
         title="Growth Lab API",
@@ -256,19 +274,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def authorize(x_api_key: str | None = Header(default=None)) -> None:
         if runtime.api_key is None:
             return
-        if x_api_key is None or not secrets.compare_digest(x_api_key, runtime.api_key):
+        if not api_key_matches(x_api_key, runtime.api_key):
             from fastapi import HTTPException
 
             raise HTTPException(status_code=401, detail="invalid API key")
-
-    @app.exception_handler(Exception)
-    async def unhandled(request: Request, error: Exception) -> JSONResponse:
-        request_id = getattr(request.state, "request_id", uuid.uuid4().hex)
-        logger.exception("unhandled request error", extra={"request_id": request_id})
-        return JSONResponse(
-            status_code=500,
-            content={"error": "INTERNAL_ERROR", "request_id": request_id},
-        )
 
     @app.get("/healthz", include_in_schema=False)
     async def health() -> dict[str, str]:

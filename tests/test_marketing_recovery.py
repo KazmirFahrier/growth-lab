@@ -14,16 +14,21 @@ import pytest
 
 from growth_lab.marketing import (
     ChannelResponse,
-    bootstrap_roas_ci,
+    MmmDraws,
+    MmmFit,
+    bootstrap_mmm,
     fit_geometric_ltv,
     fit_mmm,
     last_touch,
     linear_touch,
     markov_removal,
+    mix_at_total,
     optimal_allocation,
+    reallocation_gain,
+    revenue_of,
 )
 from growth_lab.simulator import SimOutput, Truth
-from growth_lab.simulator.scenarios import journey_paths, mmm_market
+from growth_lab.simulator.scenarios import MmmScenario, journey_paths, mmm_market
 
 # --- MMM --------------------------------------------------------------------
 
@@ -75,28 +80,51 @@ def test_mmm_contribution_decomposition_adds_up(mmm_scenario, mmm_fit) -> None: 
     assert np.allclose(reconstructed, mmm_fit.fitted, atol=1e-6)
 
 
-def test_mmm_bootstrap_ci_is_informative_and_honest(mmm_scenario, mmm_fit) -> None:  # type: ignore[no-untyped-def]
-    """Conditional-on-shape bootstrap intervals are known to undercover
-    (they ignore adstock/saturation selection uncertainty — documented in
-    bootstrap_roas_ci). The bar: intervals must be tight enough to be useful,
-    truth must sit within CI plus a 10% model-selection margin for every
-    channel, and at least half must be strictly covered."""
-    lower, upper = bootstrap_roas_ci(
+@pytest.fixture(scope="module")
+def mmm_draws(mmm_scenario, mmm_fit) -> MmmDraws:  # type: ignore[no-untyped-def]
+    return bootstrap_mmm(
         mmm_fit,
         mmm_scenario.spend,
         mmm_scenario.revenue,
         mmm_scenario.day_of_week,
-        n_boot=200,
+        n_boot=100,
     )
+
+
+def test_mmm_intervals_hold_the_truth(mmm_scenario, mmm_fit, mmm_draws) -> None:  # type: ignore[no-untyped-def]
+    """Each round refits the curve shapes too, so the interval includes the
+    uncertainty about them. Holding the shapes fixed gives intervals that look
+    better and hold the truth less often. How often is a question for many
+    markets (test_many_seeds.py). On this one, social misses by 1%."""
+    lower, upper = np.quantile(mmm_draws.roas, [0.025, 0.975], axis=0)
     estimated = mmm_fit.roas(mmm_scenario.spend)
-    strictly_covered = 0
-    for c, name in enumerate(mmm_scenario.channels):
-        width = upper[c] - lower[c]
-        assert 0 < width < 0.5 * estimated[c], f"{name}: uninformative CI"
-        margin = 0.10 * estimated[c]
-        assert lower[c] - margin <= mmm_scenario.true_roas[c] <= upper[c] + margin, name
-        strictly_covered += bool(lower[c] <= mmm_scenario.true_roas[c] <= upper[c])
-    assert strictly_covered >= 2
+    truth = mmm_scenario.true_roas
+    assert ((lower <= truth) & (truth <= upper)).sum() >= 3
+    assert (np.maximum(lower - truth, truth - upper) < 0.02 * truth).all()
+    assert (upper - lower < estimated).all(), "uninformative interval"
+
+    fixed = bootstrap_mmm(
+        mmm_fit,
+        mmm_scenario.spend,
+        mmm_scenario.revenue,
+        mmm_scenario.day_of_week,
+        n_boot=100,
+        refit_shapes=False,
+    )
+    fixed_lower, fixed_upper = np.quantile(fixed.roas, [0.025, 0.975], axis=0)
+    assert (upper - lower).mean() > (fixed_upper - fixed_lower).mean()
+
+
+def test_mmm_over_credits_when_spend_follows_demand() -> None:
+    """The documented blind spot. Teams spend more when demand is high, and
+    demand is not in the data. The model still fits well and reports too much
+    return, which is why an MMM needs an experiment to anchor it."""
+    market = mmm_market(demand_driven=True)
+    fit = fit_mmm(market.spend, market.revenue, market.day_of_week, market.channels)
+    video = market.channels.index("video")
+    assert fit.r_squared > 0.85
+    assert fit.roas(market.spend)[video] > 1.5 * market.true_roas[video]
+    assert fit.contribution.sum() > 1.05 * market.true_contribution.sum()
 
 
 # --- attribution ------------------------------------------------------------
@@ -203,6 +231,50 @@ def test_optimizer_beats_proportional_and_uniform() -> None:
     assert allocation.expected_daily_revenue > revenue_of(uniform)
     historical = [800.0, 500.0, 300.0, 200.0]  # the sim's static plan
     assert allocation.expected_daily_revenue > revenue_of(historical)
+
+
+def _curves(beta, decay, half_sat, channels) -> tuple[ChannelResponse, ...]:  # type: ignore[no-untyped-def]
+    return tuple(
+        ChannelResponse(name, float(b), float(d), float(h))
+        for name, b, d, h in zip(channels, beta, decay, half_sat, strict=True)
+    )
+
+
+def test_reallocation_gain_is_corrected_for_optimism(
+    mmm_scenario: MmmScenario, mmm_fit: MmmFit, mmm_draws: MmmDraws
+) -> None:
+    """The plan is chosen on noisy curves, so the gain they promise is too
+    high. The bootstrap has to take part of it back, and the range has to
+    include what the plan really earns on the true curves."""
+    names = mmm_scenario.channels
+    fitted = _curves(mmm_fit.beta, mmm_fit.decay, mmm_fit.half_sat, names)
+    truth = _curves(
+        mmm_scenario.true_beta, mmm_scenario.true_decay, mmm_scenario.true_half_sat, names
+    )
+    draws = tuple(
+        _curves(b, d, h, names)
+        for b, d, h in zip(mmm_draws.beta, mmm_draws.decay, mmm_draws.half_sat, strict=True)
+    )
+    current = mmm_scenario.spend.mean(axis=0)
+    budget = float(current.sum())
+    gain = reallocation_gain(fitted, draws, current, budget)
+    plan = optimal_allocation(fitted, budget).daily_spend
+    real = revenue_of(truth, plan) - revenue_of(truth, current)
+    best = revenue_of(truth, optimal_allocation(truth, budget).daily_spend) - revenue_of(
+        truth, current
+    )
+    assert real <= best + 1e-6
+    assert gain.claimed > best, "the fitted curves promise more than the best possible plan earns"
+    assert gain.corrected < gain.claimed
+    assert gain.low < gain.corrected < gain.high
+
+
+def test_mix_at_total_keeps_the_shares() -> None:
+    current = np.array([800.0, 500.0, 300.0, 200.0])
+    scaled = mix_at_total(current, 3600.0)
+    assert np.allclose(scaled, 2 * current)
+    with pytest.raises(ValueError, match="non-negative"):
+        mix_at_total(np.zeros(4), 100.0)
 
 
 def test_optimizer_matches_brute_force_on_two_channels() -> None:

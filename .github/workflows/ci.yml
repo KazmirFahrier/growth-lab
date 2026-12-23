@@ -33,7 +33,7 @@ jobs:
       - name: Tests with coverage and truth seal
         env:
           DBT_SEND_ANONYMOUS_USAGE_STATS: "false"
-        run: pytest --cov=growth_lab --cov-report=term --cov-fail-under=65
+        run: pytest --cov=growth_lab --cov-report=term --cov-fail-under=85
 
   package:
     runs-on: ubuntu-latest
@@ -51,7 +51,7 @@ jobs:
       - name: Verify wheel in a clean environment
         run: |
           python -m venv /tmp/growth-lab-wheel
-          /tmp/growth-lab-wheel/bin/pip install "$(printf '%s' dist/*.whl)[service,ml]" -c constraints.txt
+          /tmp/growth-lab-wheel/bin/pip install "$(printf '%s' dist/*.whl)[service,churn]" -c constraints.txt
           cd /tmp
           /tmp/growth-lab-wheel/bin/python -c "import growth_lab; import growth_lab.service; import growth_lab.serve; assert growth_lab.__version__ == '1.0.0'"
 
@@ -79,5 +79,14 @@ jobs:
           curl -fsS -X POST http://127.0.0.1:8001/predict \
             -H "X-API-Key: $API_KEY" \
             -H "Content-Type: application/json" \
-            -d '{"user_id":1,"channel":"search","plan":"pro","tenure_days":120,"txn_count_obs":4,"total_spend_obs":79.96,"avg_txn_amount_obs":19.99,"days_since_last_txn":15,"txn_freq_monthly":1.0,"had_fraud_obs":0,"signup_dow":2,"signup_month":3}' \
+            -d '{"user_id":1,"channel":"search","plan":"pro","tenure_days":60,"txn_count_obs":2,"total_spend_obs":39.98,"avg_txn_amount_obs":19.99,"days_since_last_txn":30,"txn_freq_monthly":1.0,"had_fraud_obs":0,"signup_dow":2,"signup_month":3}' \
             | python -c "import json,sys; assert 0 <= json.load(sys.stdin)['churn_probability'] <= 1"
+      - name: Images carry no simulator, build tools or customer data
+        run: |
+          for image in analytics churn; do
+            docker run --rm "growth-lab-$image:ci" python -c "
+          from importlib.util import find_spec
+          for name in ('growth_lab.simulator', 'dbt', 'mlflow', 'pptx', 'pip'):
+              assert find_spec(name) is None, f'{name} is in the $image image'"
+          done
+          docker run --rm growth-lab-churn:ci sh -c '! find / -name "*.duckdb" 2>/dev/null | grep .'

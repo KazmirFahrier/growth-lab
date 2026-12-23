@@ -2,6 +2,8 @@
 
 Selects a champion through temporal cross validation, evaluates it once on an
 untouched final holdout, and writes a versioned model artifact for serving.
+A more complex model only wins if it beats the simpler ones, a churn rate per
+plan included, by more than the noise between folds.
 
 Usage:
   growth-lab-train                          # full pipeline
@@ -24,6 +26,7 @@ import mlflow.sklearn
 import numpy as np
 import numpy.typing as npt
 import pandas as pd
+from sklearn.compose import ColumnTransformer
 from sklearn.dummy import DummyClassifier
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.linear_model import LogisticRegression
@@ -39,13 +42,18 @@ from sklearn.preprocessing import StandardScaler
 from xgboost import XGBClassifier
 
 from growth_lab import __version__
-from growth_lab.churn.features import build_training_set
+from growth_lab.churn.features import (
+    DEFAULT_CUTOFF_DAYS,
+    DEFAULT_HORIZON_DAYS,
+    build_training_set,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_DB = Path(os.environ.get("GROWTH_LAB_DB", str(REPO_ROOT / "data/growth_lab.duckdb")))
 MLFLOW_TRACKING_URI = os.environ.get("MLFLOW_TRACKING_URI", f"sqlite:///{REPO_ROOT / 'mlflow.db'}")
 MODEL_DIR = Path(os.environ.get("GROWTH_LAB_MODEL_DIR", str(REPO_ROOT / "models")))
 IntArray = npt.NDArray[np.int64]
+SELECTION_RULE = "simplest_within_one_standard_error"
 
 
 def _eval_model(model: Any, X_test: pd.DataFrame, y_test: IntArray, name: str) -> dict[str, float]:
@@ -94,9 +102,17 @@ SKOPS_TRUSTED_TYPES = [
 
 
 def _candidate_models() -> dict[str, Any]:
-    """Create fresh candidate estimators for one fit cycle."""
+    """Create fresh candidate estimators for one fit cycle, simplest first.
+
+    `plan_rate` is the rule a colleague would write on a whiteboard: one churn
+    rate per plan. Every other model has to beat it.
+    """
     return {
         "dummy": DummyClassifier(strategy="stratified", random_state=42),
+        "plan_rate": make_pipeline(
+            ColumnTransformer([("plan", "passthrough", ["plan_pro"])]),
+            LogisticRegression(max_iter=1000, random_state=42),
+        ),
         "logistic": make_pipeline(
             StandardScaler(),
             LogisticRegression(max_iter=1000, random_state=42, solver="liblinear"),
@@ -140,15 +156,22 @@ def _select_champion(
     valid_folds = len(next(iter(scores.values())))
     if valid_folds < 2:
         raise ValueError("temporal cross validation requires at least two two class folds")
-    mean_scores = {name: float(np.mean(values)) for name, values in scores.items()}
-    selected_name = max(mean_scores.items(), key=lambda item: item[1])[0]
-    return selected_name, scores
+    return _simplest_within_one_standard_error(scores), scores
+
+
+def _simplest_within_one_standard_error(scores: dict[str, list[float]]) -> str:
+    """The first model, from simple to complex, whose mean score is within one
+    standard error of the best mean. Differences smaller than that are noise."""
+    means = {name: float(np.mean(values)) for name, values in scores.items()}
+    best = max(means, key=lambda name: means[name])
+    standard_error = float(np.std(scores[best])) / np.sqrt(len(scores[best]))
+    return next(name for name in scores if means[name] >= means[best] - standard_error)
 
 
 def train_pipeline(
     db_path: Path = DEFAULT_DB,
-    cutoff_days: int = 120,
-    horizon_days: int = 30,
+    cutoff_days: int = DEFAULT_CUTOFF_DAYS,
+    horizon_days: int = DEFAULT_HORIZON_DAYS,
     register_model: bool = True,
 ) -> dict[str, object]:
     """Run the full churn training pipeline with MLflow tracking."""
@@ -184,12 +207,14 @@ def train_pipeline(
                 "cutoff_days": cutoff_days,
                 "horizon_days": horizon_days,
                 "n_users": ts.n_users,
+                "n_inactive_excluded": ts.n_inactive_excluded,
                 "churn_rate": ts.churn_rate,
                 "n_features": len(ts.feature_names),
                 "train_size": len(X_train),
                 "test_size": len(X_test),
                 "selection_method": "temporal_cross_validation",
                 "selection_metric": "roc_auc",
+                "selection_rule": SELECTION_RULE,
                 "selection_folds": valid_cv_folds,
                 "selection_cv_mean_auc": candidate_cv_mean[selected_name],
                 "selection_cv_std_auc": candidate_cv_std[selected_name],
@@ -268,6 +293,7 @@ def train_pipeline(
             "final_test_auc": final_test_auc,
             "selection_method": "temporal_cross_validation",
             "selection_metric": "roc_auc",
+            "selection_rule": SELECTION_RULE,
             "selection_folds": valid_cv_folds,
             "selection_cv_mean_auc": candidate_cv_mean[selected_name],
             "selection_cv_std_auc": candidate_cv_std[selected_name],
@@ -280,7 +306,10 @@ def train_pipeline(
                 for name, scores in candidate_cv_scores.items()
             },
             "model_sha256": model_sha256,
+            "cutoff_days": ts.cutoff_days,
+            "horizon_days": ts.horizon_days,
             "n_users": ts.n_users,
+            "n_inactive_excluded": ts.n_inactive_excluded,
             "churn_rate": ts.churn_rate,
             "feature_names": ts.feature_names,
             "test_metrics": dict(results),
@@ -295,8 +324,8 @@ def train_pipeline(
 def main() -> None:
     parser = argparse.ArgumentParser(description="Train churn prediction model")
     parser.add_argument("--db", type=Path, default=DEFAULT_DB, help="Path to DuckDB file")
-    parser.add_argument("--cutoff-days", type=int, default=120)
-    parser.add_argument("--horizon-days", type=int, default=30)
+    parser.add_argument("--cutoff-days", type=int, default=DEFAULT_CUTOFF_DAYS)
+    parser.add_argument("--horizon-days", type=int, default=DEFAULT_HORIZON_DAYS)
     parser.add_argument("--no-register", action="store_true", help="Skip MLflow model registration")
     args = parser.parse_args()
 

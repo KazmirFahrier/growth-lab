@@ -1,0 +1,28 @@
+name: nightly
+
+# The gates in ci.yml score one fixed seed each, which keeps them fast and
+# repeatable. This job repeats the same claims over many fresh seeds, so a
+# result that only holds on a lucky seed is found here.
+
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  many-seeds:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install pinned development dependencies
+        run: pip install -e ".[dev]" -c constraints.txt
+      - name: Repeat the recovery checks over many seeds
+        run: pytest -m nightly tests/test_many_seeds.py

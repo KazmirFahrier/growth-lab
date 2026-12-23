@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -13,6 +14,7 @@ from fastapi.testclient import TestClient
 
 from growth_lab.marketing import fit_mmm
 from growth_lab.service import Settings, create_app
+from growth_lab.service.app import JsonFormatter
 from growth_lab.simulator.scenarios import mmm_market
 
 API_KEY = "a" * 32
@@ -205,6 +207,78 @@ def test_operational_metrics_are_authenticated_and_bounded(client: TestClient) -
     assert response.status_code == 200
     assert "growth_lab_http_requests_total" in response.text
     assert 'route="/healthz"' in response.text
+
+
+def test_unknown_key_characters_are_a_401(client: TestClient) -> None:
+    response = client.post(
+        "/v1/metrics",
+        headers={"X-API-Key": "clé".encode("latin-1")},
+        json={"metrics": ["revenue"]},
+    )
+    assert response.status_code == 401
+
+
+def test_repeated_names_are_a_422(client: TestClient) -> None:
+    for body in (
+        {"metrics": ["revenue", "revenue"]},
+        {"metrics": ["revenue"], "by": ["channel", "channel"]},
+    ):
+        response = client.post("/v1/metrics", headers={"X-API-Key": API_KEY}, json=body)
+        assert response.status_code == 422, body
+
+
+def test_unexpected_errors_are_counted_logged_and_correlated(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A 500 has to be visible in the metrics, in the log with its traceback,
+    and in the headers, because that is where an operator looks."""
+
+    def explode(self: object, **kwargs: object) -> None:
+        raise RuntimeError("disk on fire")
+
+    monkeypatch.setattr("growth_lab.service.app.ForecastRevenueTool.run", explode)
+    with caplog.at_level(logging.INFO, logger="growth_lab.http"):
+        response = client.post(
+            "/v1/forecast",
+            headers={"X-API-Key": API_KEY, "X-Request-ID": "broken.1"},
+            json={"horizon_days": 7},
+        )
+    assert response.status_code == 500
+    assert response.json() == {"error": "INTERNAL_ERROR", "request_id": "broken.1"}
+    assert response.headers["X-Request-ID"] == "broken.1"
+    assert response.headers["X-Content-Type-Options"] == "nosniff"
+
+    metrics = client.get("/metrics", headers={"X-API-Key": API_KEY}).text
+    assert 'route="/v1/forecast",status="500"' in metrics
+
+    lines = [json.loads(JsonFormatter().format(record)) for record in caplog.records]
+    error = next(line for line in lines if line["message"] == "unhandled request error")
+    assert error["request_id"] == "broken.1"
+    assert "disk on fire" in error["exception"]
+    assert any(line.get("status") == 500 for line in lines)
+
+
+def test_forecast_needs_three_weeks_of_history(tmp_path: Path, service_mmm: Path) -> None:
+    path = tmp_path / "short.duckdb"
+    con = duckdb.connect(str(path))
+    try:
+        con.execute("CREATE SCHEMA marts")
+        con.execute(
+            "CREATE TABLE marts.mart_daily_channel AS SELECT "
+            "CAST(DATE '2026-01-01' + CAST(day AS INTEGER) AS DATE) AS date, "
+            "100.0 AS revenue FROM range(16) AS days(day)"
+        )
+    finally:
+        con.close()
+    app = create_app(
+        Settings(environment="test", db_path=path, mmm_params_path=service_mmm, api_key=API_KEY)
+    )
+    with TestClient(app) as local:
+        response = local.post(
+            "/v1/forecast", headers={"X-API-Key": API_KEY}, json={"horizon_days": 7}
+        )
+    assert response.status_code == 503
+    assert response.json()["error_code"] == "INSUFFICIENT_HISTORY"
 
 
 def test_request_limit_is_enforced_before_validation(service_db: Path, service_mmm: Path) -> None:

@@ -127,11 +127,12 @@ def _export_mmm(out_path: Path) -> None:
 
     import numpy as np
 
-    from growth_lab.marketing import fit_mmm
+    from growth_lab.marketing import bootstrap_mmm, fit_mmm
     from growth_lab.simulator.scenarios import mmm_market
 
     scenario = mmm_market()
     fit = fit_mmm(scenario.spend, scenario.revenue, scenario.day_of_week, scenario.channels)
+    draws = bootstrap_mmm(fit, scenario.spend, scenario.revenue, scenario.day_of_week, n_boot=100)
     payload = {
         "source": "fit_mmm on the media-market scenario (see growth_lab.marketing.mmm)",
         "r_squared": round(fit.r_squared, 4),
@@ -145,6 +146,13 @@ def _export_mmm(out_path: Path) -> None:
             }
             for c, name in enumerate(scenario.channels)
         ],
+        # Refitted curves, one row per bootstrap round. The planner uses them to
+        # take the optimizer's optimism off its claimed gain.
+        "draws": {
+            "beta": draws.beta.round(2).tolist(),
+            "decay": draws.decay.round(3).tolist(),
+            "half_sat": draws.half_sat.round(2).tolist(),
+        },
     }
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(payload, indent=2))

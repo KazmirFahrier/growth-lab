@@ -23,7 +23,7 @@ from growth_lab.integrations import (
     ToolResult,
     default_toolkit,
 )
-from growth_lab.marketing import fit_mmm
+from growth_lab.marketing import bootstrap_mmm, fit_mmm
 from growth_lab.simulator.scenarios import mmm_market
 
 NUMBER = re.compile(r"-?\d[\d,]*\.?\d*")
@@ -66,6 +66,7 @@ def db_path(warehouse: duckdb.DuckDBPyConnection, tmp_path_factory: pytest.TempP
 def mmm_params(tmp_path_factory: pytest.TempPathFactory) -> Path:
     scenario = mmm_market()
     fit = fit_mmm(scenario.spend, scenario.revenue, scenario.day_of_week, scenario.channels)
+    draws = bootstrap_mmm(fit, scenario.spend, scenario.revenue, scenario.day_of_week, n_boot=20)
     path = tmp_path_factory.mktemp("models") / "mmm.json"
     path.write_text(
         json.dumps(
@@ -81,6 +82,11 @@ def mmm_params(tmp_path_factory: pytest.TempPathFactory) -> Path:
                     }
                     for c, name in enumerate(scenario.channels)
                 ],
+                "draws": {
+                    "beta": draws.beta.tolist(),
+                    "decay": draws.decay.tolist(),
+                    "half_sat": draws.half_sat.tolist(),
+                },
             }
         )
     )
@@ -151,9 +157,68 @@ def test_budget_shift_demo_is_grounded(mmm_params: Path) -> None:
 
     result = tool.run(total_daily_budget=current_total)
     assert result.ok
-    assert result.data["expected_daily_uplift"] >= 0  # optimum can't be worse
+    assert result.data["uplift_on_fitted_curves"] >= 0  # optimum can't be worse
+    # the stated gain is the corrected one, with its range
+    assert result.data["expected_daily_uplift"] < result.data["uplift_on_fitted_curves"]
+    assert result.data["uplift_low"] < result.data["uplift_high"]
     assert len(result.data["shifts"]) == 4
     assert _content_is_grounded(result)
+
+
+def test_budget_gain_is_not_mixed_with_a_bigger_total(mmm_params: Path) -> None:
+    """Doubling the budget raises revenue. That is not a gain of the split, so
+    it is reported separately."""
+    result = BudgetPlannerTool(mmm_params).run(total_daily_budget=4000)
+    data = result.data
+    assert sum(s["current_mix_at_budget"] for s in data["shifts"]) == pytest.approx(4000, abs=0.05)
+    assert sum(s["change"] for s in data["shifts"]) == pytest.approx(0, abs=0.05)
+    assert data["effect_of_changing_the_total"] > 10 * data["uplift_on_fitted_curves"]
+    assert _content_is_grounded(result)
+
+
+def test_budget_tool_without_bootstrap_rounds_says_so(mmm_params: Path, tmp_path: Path) -> None:
+    artifact = json.loads(mmm_params.read_text())
+    del artifact["draws"]
+    path = tmp_path / "mmm.json"
+    path.write_text(json.dumps(artifact))
+    result = BudgetPlannerTool(path).run(total_daily_budget=1800)
+    assert result.ok and "optimistic" in result.content
+    assert "uplift_low" not in result.data
+
+
+@pytest.mark.parametrize(
+    "damage",
+    [
+        {"channels": []},
+        {"channels": "search"},
+        {"draws": {"beta": [[1.0]], "decay": [[0.1]], "half_sat": [[1.0]]}},
+    ],
+)
+def test_budget_tool_refuses_a_damaged_artifact(
+    mmm_params: Path, tmp_path: Path, damage: dict[str, object]
+) -> None:
+    path = tmp_path / "mmm.json"
+    path.write_text(json.dumps(json.loads(mmm_params.read_text()) | damage))
+    tool = BudgetPlannerTool(path)
+    assert not tool.is_ready()
+    assert tool.run(total_daily_budget=1800).error_code == "INVALID_MMM_PARAMS"
+
+
+def test_tools_answer_wrong_input_types_with_a_code(db_path: Path, mmm_params: Path) -> None:
+    """A model can send anything. The contract is a failure result, never an
+    exception."""
+    metrics = QueryGrowthMetricsTool(db_path)
+    assert metrics.run(metrics="cac").error_code == "INVALID_METRIC"
+    assert metrics.run(metrics=[1]).error_code == "INVALID_METRIC"
+    assert metrics.run(metrics=["cac", "cac"]).error_code == "INVALID_METRIC"
+    assert metrics.run(metrics=["cac"], by=["channel", "channel"]).error_code == "INVALID_DIMENSION"
+    assert metrics.run(metrics=["cac"], filters="display").error_code == "INVALID_FILTER"
+    for horizon in ("14", 7.5, True, None):
+        result = ForecastRevenueTool(db_path).run(horizon_days=horizon)
+        assert result.error_code == "INVALID_HORIZON", horizon
+    for budget in ("much", True, None, float("nan")):
+        result = BudgetPlannerTool(mmm_params).run(total_daily_budget=budget)
+        assert result.error_code == "INVALID_BUDGET", budget
 
 
 def test_budget_tool_without_params_gives_actionable_failure() -> None:

@@ -18,11 +18,19 @@ import numpy as np
 import numpy.typing as npt
 import pandas as pd
 import pytest
+from fastapi.testclient import TestClient
 
+import growth_lab.churn.features as churn_features
 import growth_lab.churn.train as churn_train
-from growth_lab.churn.features import build_training_set
-from growth_lab.serve.app import _build_feature_vector
+from growth_lab.churn.features import (
+    ALL_FEATURE_NAMES,
+    BILLING_PERIOD_DAYS,
+    DEFAULT_CUTOFF_DAYS,
+    build_training_set,
+)
+from growth_lab.serve.app import _build_feature_vector, create_app
 from growth_lab.serve.schemas import PredictionRequest
+from growth_lab.service import Settings
 from growth_lab.simulator.generate import simulate
 from growth_lab.simulator.params import load_truth
 from growth_lab.warehouse.load import build_all
@@ -39,6 +47,15 @@ def db_path() -> Iterator[Path]:
         yield db
 
 
+def _train_into(db_path: Path, directory: Path) -> Path:
+    """Train on the test warehouse and write the bundle to `directory`."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(churn_train, "MODEL_DIR", directory)
+        patch.setattr(churn_features, "FEATURE_NAMES_PATH", directory / "feature_names.json")
+        churn_train.train_pipeline(db_path, register_model=False)
+    return directory
+
+
 class TestFeatureEngineering:
     def test_build_training_set_returns_data(self, db_path: Path) -> None:
         ts = build_training_set(db_path, cutoff_days=60, horizon_days=30)
@@ -50,7 +67,6 @@ class TestFeatureEngineering:
     def test_feature_names_match_expected(self, db_path: Path) -> None:
         ts = build_training_set(db_path)
         expected = {
-            "tenure_days",
             "txn_count_obs",
             "total_spend_obs",
             "avg_txn_amount_obs",
@@ -69,16 +85,27 @@ class TestFeatureEngineering:
         assert (numeric.min() >= 0).all(), "All numeric features should be non-negative"
 
     def test_temporal_split_is_clean(self, db_path: Path) -> None:
-        """Labels come from a future window — features should not leak label info."""
-        ts = build_training_set(db_path, cutoff_days=30, horizon_days=30)
-        # Users with zero transactions in observation window may still have label=0
-        # (they could have transactions only in the prediction window)
-        zero_txn = ts.X["txn_count_obs"] == 0
-        if zero_txn.any():
-            # At least some users with zero obs txns should NOT be labeled churned
-            assert (ts.y[zero_txn] == 0).any(), (
-                "Users with zero observation-window transactions should not all be labeled churned"
-            )
+        """Features come from days before the cutoff, labels from days after."""
+        ts = build_training_set(db_path, cutoff_days=60, horizon_days=30)
+        assert (ts.X["days_since_last_txn"] > 0).all()
+        assert (ts.X["days_since_last_txn"] <= 60).all()
+
+    def test_customers_who_already_left_are_not_scored(self, db_path: Path) -> None:
+        """Somebody who missed a bill before the cutoff has already churned.
+        With them in the data, one line of code ("no bill lately") reaches an
+        AUC of 0.76 and the model looks good for the wrong reason."""
+        ts = build_training_set(db_path)
+        assert ts.n_inactive_excluded > 0
+        assert (ts.X["days_since_last_txn"] <= BILLING_PERIOD_DAYS).all()
+        assert (ts.X["txn_count_obs"] > 0).all()
+        # the churn rate is now one month of churn, not two stacked months
+        assert ts.churn_rate < 0.12
+
+    def test_one_observation_window_everywhere(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        assert "--cutoff-days" not in (root / "Dockerfile").read_text()
+        workflow = (root / ".github" / "workflows" / "ci.yml").read_text()
+        assert f'"tenure_days":{DEFAULT_CUTOFF_DAYS},' in workflow
 
 
 class TestTrainingPipeline:
@@ -112,15 +139,18 @@ class TestTrainingPipeline:
         assert card.get("selection_folds", 0) >= 2
         assert set(card.get("candidate_cv_auc", {})) == {
             "dummy",
+            "plan_rate",
             "logistic",
             "random_forest",
             "xgboost",
         }
         candidate_scores = card.get("candidate_cv_auc", {})
-        assert selected_model == max(
-            candidate_scores,
-            key=lambda name: candidate_scores[name]["mean"],
-        )
+        fold_scores = {name: s["fold_scores"] for name, s in candidate_scores.items()}
+        assert selected_model == churn_train._simplest_within_one_standard_error(fold_scores)
+        assert card.get("cutoff_days") == 60 and card.get("horizon_days") == 30
+        # Honest size of the signal: in this simulator churn depends on the
+        # plan and on nothing else, so nothing can score much above this.
+        assert 0.5 < card["final_test_auc"] < 0.65
         assert all(
             len(summary["fold_scores"]) == card["selection_folds"]
             for summary in candidate_scores.values()
@@ -137,6 +167,13 @@ class TestTrainingPipeline:
         }
         json.dumps(card, default=str)
 
+    def test_complexity_has_to_beat_the_noise(self) -> None:
+        select = churn_train._simplest_within_one_standard_error
+        noisy = {"simple": [0.55, 0.60, 0.50], "complex": [0.56, 0.61, 0.51]}
+        assert select(noisy) == "simple"
+        clear = {"simple": [0.55, 0.56, 0.55], "complex": [0.70, 0.71, 0.70]}
+        assert select(clear) == "complex"
+
 
 class TestServingSchema:
     def test_feature_vector_shape(self) -> None:
@@ -144,18 +181,18 @@ class TestServingSchema:
             user_id=1,
             channel="search",
             plan="pro",
-            tenure_days=120,
-            txn_count_obs=4,
-            total_spend_obs=79.96,
+            tenure_days=60,
+            txn_count_obs=2,
+            total_spend_obs=39.98,
             avg_txn_amount_obs=19.99,
-            days_since_last_txn=15,
+            days_since_last_txn=30,
             txn_freq_monthly=1.0,
             had_fraud_obs=0,
             signup_dow=2,
             signup_month=3,
         )
         vec = _build_feature_vector(req)
-        assert vec.shape[1] == 16, f"Expected 16 features, got {vec.shape[1]}"
+        assert list(vec.columns) == ALL_FEATURE_NAMES
 
     def test_prediction_request_validation(self) -> None:
         """Invalid requests should raise validation errors."""
@@ -181,13 +218,43 @@ class TestMonitoring:
         from growth_lab.monitor.drift import DriftMonitor
 
         rng = np.random.default_rng(42)
-        ref = pd.DataFrame({"a": rng.normal(0, 1, 100), "b": rng.normal(5, 2, 100)})
-        cur = pd.DataFrame({"a": rng.normal(0, 1, 100), "b": rng.normal(5, 2, 100)})
+
+        def sample(n: int, shift: float = 0.0) -> pd.DataFrame:
+            return pd.DataFrame({"a": rng.normal(shift, 1, n), "b": rng.normal(5, 2, n)})
+
         monitor = DriftMonitor()
-        monitor.set_reference(ref)
-        report = monitor.check(cur)
-        # Same distribution should show little drift
-        assert not report.any_drift or all(v < 0.2 for v in report.drift_scores.values())
+        monitor.set_reference(sample(5000), rng.beta(2, 18, 5000))
+        same = monitor.check(sample(2000), rng.beta(2, 18, 2000))
+        assert not same.any_drift and not same.prediction_drift_detected
+        assert same.warning == ""
+
+        moved = monitor.check(sample(2000, shift=0.5), rng.beta(4, 16, 2000))
+        assert moved.features_drifted == ["a"]
+        assert moved.prediction_drift_detected
+
+    def test_drift_monitor_gives_no_verdict_on_small_samples(self) -> None:
+        """At the default threshold 100 rows raise a false alarm for about one
+        unchanged feature in seven."""
+        from growth_lab.monitor.drift import DriftMonitor
+
+        rng = np.random.default_rng(1)
+        monitor = DriftMonitor()
+        monitor.set_reference(pd.DataFrame({"a": rng.normal(0, 1, 5000)}))
+        report = monitor.check(pd.DataFrame({"a": rng.normal(3, 1, 100)}))
+        assert not report.any_drift
+        assert "Too few rows" in report.warning
+
+    def test_monitoring_job_runs_on_the_trained_model(self, db_path: Path, tmp_path: Path) -> None:
+        from growth_lab.monitor.job import run_churn_monitor
+
+        report = run_churn_monitor(db_path, _train_into(db_path, tmp_path))
+        assert report["n_current"] >= 1000
+        assert report["problems"] == []
+        assert set(report["drift_scores"]) == set(ALL_FEATURE_NAMES) - {"signup_month"}
+
+        old = datetime(2030, 1, 1, tzinfo=timezone.utc)
+        stale = run_churn_monitor(db_path, tmp_path, max_age_hours=48, reference_time=old)
+        assert any("old" in p or "stale" in p.lower() for p in stale["problems"])
 
     def test_calibration_monitor(self) -> None:
         from growth_lab.monitor.calibration import CalibrationMonitor
@@ -273,39 +340,42 @@ class TestEndToEndServing:
     """End-to-end: train a model, load it into the serving stack, predict, verify."""
 
     def test_train_then_predict(self, db_path: Path, tmp_path: Path) -> None:
-        import joblib
-
-        from growth_lab.churn.train import train_pipeline
-        from growth_lab.serve.app import _build_feature_vector
-
-        # 1. Train a model and save it
-        _results = train_pipeline(db_path, cutoff_days=60, horizon_days=30, register_model=False)
-        model_path = tmp_path / "churn_model.joblib"
-        model_src = Path(__file__).resolve().parents[1] / "models" / "churn_model.joblib"
-        assert model_src.exists(), "Training should produce models/churn_model.joblib"
-        joblib.dump(joblib.load(model_src), model_path)
-
-        # 2. Load the model (simulating what serve/app.py does at startup)
-        model = joblib.load(model_path)
-
-        # 3. Build a feature vector and predict
-        req = PredictionRequest(
-            user_id=1,
-            channel="search",
-            plan="pro",
-            tenure_days=120,
-            txn_count_obs=4,
-            total_spend_obs=79.96,
-            avg_txn_amount_obs=19.99,
-            days_since_last_txn=15,
-            txn_freq_monthly=1.0,
-            had_fraud_obs=0,
-            signup_dow=2,
-            signup_month=3,
+        """The bundle that training writes is the bundle that the API accepts."""
+        _train_into(db_path, tmp_path)
+        app = create_app(
+            Settings(environment="test"),
+            model_path=tmp_path / "churn_model.joblib",
+            feature_names_path=tmp_path / "feature_names.json",
+            model_card_path=tmp_path / "model_card.json",
         )
-        X = _build_feature_vector(req)
-        prob = model.predict_proba(X)[0, 1]
-
-        # 4. Verify output shape and range
-        assert 0.0 <= prob <= 1.0, f"Probability {prob} out of [0, 1]"
-        assert X.shape[1] == 16, f"Expected 16 features, got {X.shape[1]}"
+        request = {
+            "user_id": 1,
+            "channel": "search",
+            "plan": "pro",
+            "tenure_days": 60,
+            "txn_count_obs": 2,
+            "total_spend_obs": 39.98,
+            "avg_txn_amount_obs": 19.99,
+            "days_since_last_txn": 30,
+            "txn_freq_monthly": 1.0,
+            "had_fraud_obs": 0,
+            "signup_dow": 2,
+            "signup_month": 3,
+        }
+        with TestClient(app) as client:
+            assert client.get("/ready").status_code == 200
+            pro = client.post("/predict", json=request)
+            basic = client.post(
+                "/predict",
+                json={
+                    **request,
+                    "plan": "basic",
+                    "total_spend_obs": 19.98,
+                    "avg_txn_amount_obs": 9.99,
+                },
+            )
+            model = client.get("/model").json()
+        assert pro.status_code == 200 and basic.status_code == 200
+        # the one real difference between customers in this simulator
+        assert pro.json()["churn_probability"] < basic.json()["churn_probability"]
+        assert model["cutoff_days"] == 60 and model["horizon_days"] == 30

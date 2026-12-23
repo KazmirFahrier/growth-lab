@@ -8,7 +8,6 @@ import logging
 import os
 import secrets
 import time
-import uuid
 import warnings
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -21,13 +20,13 @@ import joblib
 import numpy as np
 import numpy.typing as npt
 import pandas as pd
-from fastapi import Depends, FastAPI, Header, HTTPException, Request
+from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.concurrency import run_in_threadpool
 from fastapi.responses import JSONResponse, Response
 from prometheus_client import CollectorRegistry, Counter, Gauge, Histogram, generate_latest
 
 from growth_lab import __version__
-from growth_lab.churn.features import ALL_FEATURE_NAMES
+from growth_lab.churn.features import ALL_FEATURE_NAMES, BILLING_PERIOD_DAYS
 from growth_lab.serve.schemas import (
     BatchPredictionRequest,
     BatchPredictionResponse,
@@ -36,7 +35,12 @@ from growth_lab.serve.schemas import (
     PredictionRequest,
     PredictionResponse,
 )
-from growth_lab.service.app import BodyLimitMiddleware, RuntimeMiddleware, configure_logging
+from growth_lab.service.app import (
+    BodyLimitMiddleware,
+    RuntimeMiddleware,
+    api_key_matches,
+    configure_logging,
+)
 from growth_lab.service.config import Settings
 from growth_lab.service.observability import RequestMetrics
 
@@ -109,6 +113,12 @@ def _validate_model_card(value: Any, feature_names: list[str]) -> dict[str, Any]
     candidate_scores = value.get("candidate_cv_auc")
     test_metrics = value.get("test_metrics")
     model_sha256 = value.get("model_sha256")
+    for window in ("cutoff_days", "horizon_days"):
+        days = value.get(window)
+        if not isinstance(days, int) or isinstance(days, bool) or days < 1:
+            raise ValueError(f"model card has an invalid {window}")
+    if value.get("selection_rule") != "simplest_within_one_standard_error":
+        raise ValueError("model card has an invalid selection rule")
     if not isinstance(n_users, int) or n_users < 1:
         raise ValueError("model card has an invalid user count")
     if not isinstance(churn_rate, (int, float)) or not np.isfinite(churn_rate):
@@ -159,9 +169,10 @@ def _validate_model_card(value: Any, feature_names: list[str]) -> dict[str, Any]
         float(selected_std), float(cast(float, selection_std))
     ):
         raise ValueError("model card selection evidence is inconsistent")
-    highest_mean = max(float(summary["mean"]) for summary in candidate_scores.values())
-    if not np.isclose(float(selected_mean), highest_mean):
-        raise ValueError("model card selected candidate is not the validation champion")
+    best = max(candidate_scores.values(), key=lambda summary: float(summary["mean"]))
+    noise = float(best["std"]) / float(np.sqrt(selection_folds))
+    if float(selected_mean) < float(best["mean"]) - noise - 1e-9:
+        raise ValueError("model card selected candidate is worse than the best by more than noise")
     selected_auc_key = f"{best_model}_roc_auc"
     if not isinstance(test_metrics, dict) or not _is_unit_interval_number(
         test_metrics.get(selected_auc_key)
@@ -216,7 +227,6 @@ def load_model(
 
 def _build_feature_vector(request: PredictionRequest) -> pd.DataFrame:
     values = {
-        "tenure_days": float(request.tenure_days),
         "txn_count_obs": float(request.txn_count_obs),
         "total_spend_obs": request.total_spend_obs,
         "avg_txn_amount_obs": request.avg_txn_amount_obs,
@@ -238,6 +248,27 @@ def _build_feature_vector(request: PredictionRequest) -> pd.DataFrame:
     )
 
 
+def _require_training_population(state: ChurnState, request: PredictionRequest) -> None:
+    """Refuse customers the model was not trained on, instead of guessing."""
+    cutoff = int(state.model_card["cutoff_days"])
+    if request.tenure_days != cutoff:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"user {request.user_id}: this model scores customers {cutoff} days after "
+                f"signup, got tenure_days={request.tenure_days}"
+            ),
+        )
+    if request.txn_count_obs == 0 or request.days_since_last_txn > BILLING_PERIOD_DAYS:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"user {request.user_id}: no payment in the last {BILLING_PERIOD_DAYS} days. "
+                "This customer has already left, and the model only scores active customers"
+            ),
+        )
+
+
 def _predict_one(
     state: ChurnState,
     metrics: ChurnMetrics,
@@ -245,6 +276,7 @@ def _predict_one(
 ) -> PredictionResponse:
     if state.model is None:
         raise HTTPException(status_code=503, detail="model not loaded")
+    _require_training_population(state, request)
     started = time.perf_counter()
     try:
         probability = float(state.model.predict_proba(_build_feature_vector(request))[0, 1])
@@ -330,17 +362,8 @@ def create_app(
     async def authorize(x_api_key: str | None = Header(default=None)) -> None:
         if runtime.api_key is None:
             return
-        if x_api_key is None or not secrets.compare_digest(x_api_key, runtime.api_key):
+        if not api_key_matches(x_api_key, runtime.api_key):
             raise HTTPException(status_code=401, detail="invalid API key")
-
-    @app.exception_handler(Exception)
-    async def unhandled(request: Request, error: Exception) -> JSONResponse:
-        request_id = getattr(request.state, "request_id", uuid.uuid4().hex)
-        logger.exception("unhandled churn request error", extra={"request_id": request_id})
-        return JSONResponse(
-            status_code=500,
-            content={"error": "INTERNAL_ERROR", "request_id": request_id},
-        )
 
     @app.get("/health", response_model=HealthResponse, include_in_schema=False)
     async def health() -> HealthResponse:
@@ -369,6 +392,8 @@ def create_app(
             model_version=__version__,
             feature_names=state.feature_names,
             training_date=str(state.model_card.get("training_date", "unknown")),
+            cutoff_days=int(state.model_card["cutoff_days"]),
+            horizon_days=int(state.model_card["horizon_days"]),
             n_users=int(state.model_card.get("n_users", 0)),
             churn_rate=float(state.model_card.get("churn_rate", 0.0)),
             best_model=str(state.model_card.get("best_model", "unknown")),
@@ -376,6 +401,7 @@ def create_app(
             final_test_auc=float(state.model_card.get("final_test_auc", 0.0)),
             selection_method=str(state.model_card.get("selection_method", "unknown")),
             selection_metric=str(state.model_card.get("selection_metric", "unknown")),
+            selection_rule=str(state.model_card.get("selection_rule", "unknown")),
             selection_folds=int(state.model_card.get("selection_folds", 0)),
             selection_cv_mean_auc=float(state.model_card.get("selection_cv_mean_auc", 0.0)),
             selection_cv_std_auc=float(state.model_card.get("selection_cv_std_auc", 0.0)),
