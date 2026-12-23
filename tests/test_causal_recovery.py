@@ -14,6 +14,7 @@ import pytest
 from growth_lab.causal import (
     AssumptionViolation,
     diff_in_diff,
+    event_study,
     ipw_ate,
     naive_difference,
     naive_ols_slope,
@@ -59,6 +60,32 @@ def test_did_blocks_on_differential_trends() -> None:
         diff_in_diff(s.panel)
 
 
+def test_did_reports_how_much_hidden_trend_it_survives() -> None:
+    """The placebo has little power, so the result has to say how steep a
+    trend would overturn it."""
+    result = diff_in_diff(geo_rollout().panel)
+    assert result.pretrend_slope_low < 0 < result.pretrend_slope_high
+    assert result.breakdown_slope > result.pretrend_slope_high
+    assert result.robust_to_pretrend
+
+    nothing = diff_in_diff(geo_rollout(effect=0.0).panel)
+    assert nothing.breakdown_slope == 0.0
+    assert not nothing.robust_to_pretrend
+
+
+def test_event_study_is_flat_before_and_shifted_after() -> None:
+    s = geo_rollout()
+    gaps = event_study(s.panel, window=10)
+    before, after = gaps[~gaps["post"]], gaps[gaps["post"]]
+    assert len(before) == 6 and len(after) == 6
+    assert before["gap"].abs().max() < 0.003
+    assert abs(after["gap"].mean() - s.true_att) < 0.002
+
+    drifting = event_study(geo_rollout(differential_trends=True).panel, window=10)
+    early = drifting[~drifting["post"]]["gap"].to_numpy()
+    assert (np.diff(early) > 0).all(), "a differential trend shows as a staircase"
+
+
 # --- RDD --------------------------------------------------------------------
 
 
@@ -79,6 +106,17 @@ def test_rdd_blocks_on_manipulation() -> None:
     s = spend_threshold(manipulated=True)
     with pytest.raises(AssumptionViolation, match="density"):
         sharp_rdd(s.running, s.outcome, s.cutoff)
+
+
+def test_rdd_density_check_works_at_production_scale() -> None:
+    """The score density slopes at the cutoff. A check that compares raw
+    counts on both sides calls that manipulation once the sample is large."""
+    s = spend_threshold(n=1_000_000)
+    result = sharp_rdd(s.running, s.outcome, s.cutoff)
+    assert abs(result.effect - s.true_effect) < 0.01
+    small = spend_threshold(n=4_000, manipulated=True)
+    with pytest.raises(AssumptionViolation, match="density"):
+        sharp_rdd(small.running, small.outcome, small.cutoff)
 
 
 # --- IPW --------------------------------------------------------------------

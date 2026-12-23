@@ -6,7 +6,7 @@ and its diagnostics are required to *refuse* datasets whose identifying
 assumptions fail — a confident wrong answer is worse than no answer.
 """
 
-from growth_lab.causal.did import DidResult, diff_in_diff
+from growth_lab.causal.did import DidResult, diff_in_diff, event_study
 from growth_lab.causal.exceptions import AssumptionViolation
 from growth_lab.causal.iv import IvResult, two_stage_least_squares
 from growth_lab.causal.naive import naive_difference, naive_ols_slope
@@ -22,6 +22,7 @@ __all__ = [
     "RddResult",
     "TLearnerResult",
     "diff_in_diff",
+    "event_study",
     "ipw_ate",
     "naive_difference",
     "naive_ols_slope",
