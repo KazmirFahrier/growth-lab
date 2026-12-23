@@ -22,7 +22,7 @@ FloatArray = npt.NDArray[np.float64]
 BoolArray = npt.NDArray[np.bool_]
 
 
-# --- DiD: staggered feature rollout by geo ---------------------------------
+# --- DiD: feature rollout to half the geos on one day ---------------------------------
 
 
 @dataclass(frozen=True)
@@ -234,7 +234,7 @@ def _adstock(spend: FloatArray, decay: float) -> FloatArray:
     return out
 
 
-def mmm_market(seed: int = 4, n_days: int = 600) -> MmmScenario:
+def mmm_market(seed: int = 4, n_days: int = 600, demand_driven: bool = False) -> MmmScenario:
     """Four media channels driving revenue through carryover and saturation.
 
     Spend follows independent AR(1)-in-log dynamics with campaign pulses and
@@ -243,6 +243,11 @@ def mmm_market(seed: int = 4, n_days: int = 600) -> MmmScenario:
     The true transform per channel is geometric adstock followed by a
     Michaelis-Menten saturation curve; the scenario exposes the exact per-day
     incremental contribution so MMM estimates can be scored against truth.
+
+    With `demand_driven`, marketers spend more when demand is already high, as
+    real teams do. Demand also lifts revenue directly and is not in the data,
+    so an MMM must credit part of it to the channels. No gate can see this
+    from spend and revenue alone. It takes an experiment.
     """
     rng = np.random.default_rng(seed)
     base_spend = np.array([800.0, 500.0, 300.0, 200.0])
@@ -269,6 +274,16 @@ def mmm_market(seed: int = 4, n_days: int = 600) -> MmmScenario:
             dark[start : start + 14] = 0.0
         spend[:, c] = base_spend[c] * np.exp(ar) * pulse * dark
 
+    demand = np.zeros(n_days)
+    if demand_driven:
+        # separate stream, so the default market stays exactly as it was
+        shocks = np.random.default_rng([seed, 1]).normal(0.0, 0.3, size=n_days)
+        level = 0.0
+        for t in range(n_days):
+            level = 0.95 * level + shocks[t]
+            demand[t] = level
+        spend *= np.exp(0.4 * demand)[:, None]
+
     contribution = np.empty((n_days, n_ch))
     for c in range(n_ch):
         adstocked = _adstock(spend[:, c], float(decay[c]))
@@ -279,6 +294,7 @@ def mmm_market(seed: int = 4, n_days: int = 600) -> MmmScenario:
         true_base
         + dow_effect[dow]
         + contribution.sum(axis=1)
+        + 900.0 * demand
         + rng.normal(0, noise_sd, size=n_days)
     )
     true_roas = contribution.sum(axis=0) / spend.sum(axis=0)

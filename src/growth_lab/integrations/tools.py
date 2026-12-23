@@ -18,10 +18,18 @@ from typing import Any
 
 import duckdb
 import numpy as np
+import numpy.typing as npt
 
-from growth_lab.forecasting import HoltWinters
+from growth_lab.forecasting import MIN_HISTORY_DAYS, HoltWinters
 from growth_lab.integrations.contract import ToolResult, ToolSpec
-from growth_lab.marketing import ChannelResponse, fit_geometric_ltv, optimal_allocation
+from growth_lab.marketing import (
+    ChannelResponse,
+    fit_geometric_ltv,
+    mix_at_total,
+    optimal_allocation,
+    reallocation_gain,
+    revenue_of,
+)
 from growth_lab.warehouse.semantic import (
     DIMENSIONS,
     METRICS,
@@ -29,6 +37,22 @@ from growth_lab.warehouse.semantic import (
     compute_metrics,
     parameterized_metric_query,
 )
+
+
+def _name_list(value: Any) -> list[str] | None:
+    """A list of names, or None when the caller sent anything else."""
+    if value is None:
+        return []
+    if not isinstance(value, (list, tuple)) or not all(isinstance(v, str) for v in value):
+        return None
+    return list(value)
+
+
+def _number(value: Any) -> float | None:
+    """A finite number, or None. Text and booleans are not numbers."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    return float(value) if math.isfinite(value) else None
 
 
 def _connect(db_path: Path) -> duckdb.DuckDBPyConnection | ToolResult:
@@ -56,7 +80,8 @@ class QueryGrowthMetricsTool:
             description=(
                 "Compute governed growth metrics (ratio-of-sums semantic layer). "
                 f"Known metrics: {', '.join(sorted(METRICS))}. Optional grouping "
-                "by 'channel' or 'date' and a simple SQL filter on those columns."
+                "by 'channel' or 'date', and structured filters (channel, start_date, "
+                "end_date). SQL text is never accepted."
             ),
             input_schema={
                 "type": "object",
@@ -79,14 +104,22 @@ class QueryGrowthMetricsTool:
         )
 
     def run(self, **kwargs: Any) -> ToolResult:
-        metrics = list(kwargs.get("metrics", []))
-        by = list(kwargs.get("by", []) or [])
+        metrics = _name_list(kwargs.get("metrics"))
+        if metrics is None:
+            return ToolResult.failure("INVALID_METRIC", "metrics must be a list of names")
+        by = _name_list(kwargs.get("by"))
+        if by is None:
+            return ToolResult.failure("INVALID_DIMENSION", "by must be a list of names")
         unknown = [m for m in metrics if m not in METRICS]
         if not metrics or unknown:
             return ToolResult.failure(
                 "INVALID_METRIC",
                 f"unknown metric(s) {unknown}; known: {sorted(METRICS)}",
             )
+        if len(set(metrics)) != len(metrics):
+            return ToolResult.failure("INVALID_METRIC", "each metric may be requested once")
+        if len(set(by)) != len(by):
+            return ToolResult.failure("INVALID_DIMENSION", "each dimension may be used once")
         invalid_dimensions = [dimension for dimension in by if dimension not in DIMENSIONS]
         if invalid_dimensions:
             return ToolResult.failure(
@@ -98,8 +131,11 @@ class QueryGrowthMetricsTool:
                 "UNSAFE_FILTER",
                 "raw SQL filters are not accepted; use the structured filters object",
             )
+        raw_filters = kwargs.get("filters")
+        if raw_filters is not None and not isinstance(raw_filters, dict):
+            return ToolResult.failure("INVALID_FILTER", "filters must be an object")
         try:
-            filters = MetricFilters.from_mapping(kwargs.get("filters"))
+            filters = MetricFilters.from_mapping(raw_filters)
         except ValueError as error:
             return ToolResult.failure("INVALID_FILTER", str(error))
         con = _connect(self.db_path)
@@ -203,11 +239,17 @@ class ForecastRevenueTool:
         )
 
     def run(self, **kwargs: Any) -> ToolResult:
-        horizon = int(kwargs.get("horizon_days", 0))
-        if not 1 <= horizon <= self.max_horizon:
+        requested = _number(kwargs.get("horizon_days"))
+        if (
+            requested is None
+            or not requested.is_integer()
+            or not 1 <= requested <= self.max_horizon
+        ):
             return ToolResult.failure(
-                "INVALID_HORIZON", f"horizon_days must be in [1, {self.max_horizon}]"
+                "INVALID_HORIZON",
+                f"horizon_days must be a whole number in [1, {self.max_horizon}]",
             )
+        horizon = int(requested)
         con = _connect(self.db_path)
         if isinstance(con, ToolResult):
             return con
@@ -220,9 +262,10 @@ class ForecastRevenueTool:
             return ToolResult.failure("WAREHOUSE_QUERY_FAILED", "forecast query failed")
         finally:
             con.close()
-        if len(series) < 14:
+        if len(series) < MIN_HISTORY_DAYS:
             return ToolResult.failure(
-                "INSUFFICIENT_HISTORY", "at least 14 daily observations are required"
+                "INSUFFICIENT_HISTORY",
+                f"at least {MIN_HISTORY_DAYS} daily observations are required",
             )
         model = HoltWinters()
         model.fit(series["revenue"].to_numpy(dtype=np.float64))
@@ -233,6 +276,48 @@ class ForecastRevenueTool:
             total=round(float(point.sum()), 2),
             daily=[round(float(v), 2) for v in point],
         )
+
+
+@dataclass(frozen=True)
+class _MmmArtifact:
+    """The curves written by `python -m growth_lab export-mmm`."""
+
+    responses: tuple[ChannelResponse, ...]
+    draws: tuple[tuple[ChannelResponse, ...], ...]
+    current: npt.NDArray[np.float64]
+    source: str
+
+
+def _load_mmm_artifact(path: Path) -> _MmmArtifact:
+    """Read and validate the artifact. Raises ValueError when it is unusable."""
+    try:
+        params = json.loads(path.read_text())
+        channels = params["channels"]
+        names = [str(c["name"]) for c in channels]
+        responses = tuple(
+            ChannelResponse(c["name"], c["beta"], c["decay"], c["half_sat"]) for c in channels
+        )
+        current = np.array([float(c["current_daily_spend"]) for c in channels])
+        # A bootstrap round can push a weak channel slightly below zero. Such a
+        # channel earns nothing in that round.
+        draws = tuple(
+            tuple(
+                ChannelResponse(name, max(float(beta), 0.0), float(decay), float(half_sat))
+                for name, beta, decay, half_sat in zip(names, *curves, strict=True)
+            )
+            for curves in zip(
+                *(params.get("draws", {}).get(k, []) for k in ("beta", "decay", "half_sat")),
+                strict=True,
+            )
+        )
+        if not responses:
+            raise ValueError("no channels")
+        mix_at_total(current, 1.0)
+    except (AttributeError, OSError, KeyError, TypeError, ValueError) as error:
+        raise ValueError(f"invalid MMM parameter artifact at {path}") from error
+    return _MmmArtifact(
+        responses, draws, current, str(params.get("source", "fitted MMM parameters"))
+    )
 
 
 @dataclass
@@ -247,9 +332,11 @@ class BudgetPlannerTool:
         return ToolSpec(
             name="plan_budget",
             description=(
-                "Allocate a total daily media budget across channels to maximize "
+                "Split a total daily media budget across channels to maximize "
                 "steady-state revenue, using fitted MMM response curves "
-                "(adstock + saturation). Compares against the current allocation."
+                "(adstock + saturation). The gain is measured against today's "
+                "split at the same total, with the optimizer's own optimism "
+                "removed when the artifact carries bootstrap rounds."
             ),
             input_schema={
                 "type": "object",
@@ -258,10 +345,20 @@ class BudgetPlannerTool:
             },
         )
 
+    def is_ready(self) -> bool:
+        """Whether the artifact exists and is valid."""
+        try:
+            _load_mmm_artifact(self.params_path)
+        except ValueError:
+            return False
+        return True
+
     def run(self, **kwargs: Any) -> ToolResult:
-        budget = float(kwargs.get("total_daily_budget", 0.0))
-        if not math.isfinite(budget) or budget <= 0:
-            return ToolResult.failure("INVALID_BUDGET", "total_daily_budget must be positive")
+        budget = _number(kwargs.get("total_daily_budget"))
+        if budget is None or budget <= 0:
+            return ToolResult.failure(
+                "INVALID_BUDGET", "total_daily_budget must be a positive number"
+            )
         if not self.params_path.exists():
             return ToolResult.failure(
                 "NO_MMM_PARAMS",
@@ -269,41 +366,62 @@ class BudgetPlannerTool:
                 "run `python -m growth_lab export-mmm` first",
             )
         try:
-            params = json.loads(self.params_path.read_text())
-            channels = params["channels"]
-            responses = tuple(
-                ChannelResponse(c["name"], c["beta"], c["decay"], c["half_sat"]) for c in channels
-            )
-            current = {c["name"]: float(c["current_daily_spend"]) for c in channels}
-        except (OSError, json.JSONDecodeError, KeyError, TypeError, ValueError):
+            artifact = _load_mmm_artifact(self.params_path)
+        except ValueError:
             return ToolResult.failure("INVALID_MMM_PARAMS", "MMM parameter artifact is invalid")
-        if not responses:
-            return ToolResult.failure(
-                "INVALID_MMM_PARAMS", "MMM parameter artifact has no channels"
-            )
 
+        responses = artifact.responses
         allocation = optimal_allocation(responses, budget)
-        current_revenue = sum(r.revenue(current[r.name]) for r in responses)
+        mix = mix_at_total(artifact.current, budget)
+        today = revenue_of(responses, artifact.current)
+        same_total = revenue_of(responses, mix)
+        claimed = allocation.expected_daily_revenue - same_total
         shifts: list[dict[str, str | float]] = [
             {
                 "channel": name,
-                "current": round(current[name], 2),
+                "current": round(float(current), 2),
+                "current_mix_at_budget": round(float(scaled), 2),
                 "recommended": round(float(spend), 2),
-                "change": round(float(spend) - current[name], 2),
+                "change": round(float(spend) - float(scaled), 2),
             }
-            for name, spend in zip(allocation.channels, allocation.daily_spend, strict=True)
+            for name, current, scaled, spend in zip(
+                allocation.channels, artifact.current, mix, allocation.daily_spend, strict=True
+            )
         ]
-        uplift = allocation.expected_daily_revenue - current_revenue
         biggest = max(shifts, key=lambda s: abs(float(str(s["change"]))))
+        data: dict[str, Any] = {
+            "total_daily_budget": budget,
+            "current_total_daily_spend": round(float(artifact.current.sum()), 2),
+            "shifts": shifts,
+            "expected_daily_revenue_today": round(today, 2),
+            "expected_daily_revenue_current_mix": round(same_total, 2),
+            "expected_daily_revenue_optimal": round(allocation.expected_daily_revenue, 2),
+            "effect_of_changing_the_total": round(same_total - today, 2),
+            "uplift_on_fitted_curves": round(claimed, 2),
+            "source": artifact.source,
+        }
+        if artifact.draws:
+            gain = reallocation_gain(responses, artifact.draws, artifact.current, budget)
+            data |= {
+                "expected_daily_uplift": round(gain.corrected, 2),
+                "uplift_low": round(gain.low, 2),
+                "uplift_high": round(gain.high, 2),
+                "interval_percent": round(100 * gain.level, 1),
+            }
+            headline = (
+                f"worth about {gain.corrected:+,.2f} a day over today's split at the same "
+                f"total ({100 * gain.level:.0f}% range {gain.low:+,.2f} to {gain.high:+,.2f})"
+            )
+        else:
+            data["expected_daily_uplift"] = round(claimed, 2)
+            headline = (
+                f"worth {claimed:+,.2f} a day over today's split at the same total on the "
+                "fitted curves, which is optimistic (no bootstrap rounds in the artifact)"
+            )
         return ToolResult.success(
-            f"reallocating moves expected daily revenue by {uplift:+,.2f}; "
+            f"the recommended split of {budget:,.2f} a day is {headline}; "
             f"largest shift: {biggest['channel']} {biggest['change']:+,.2f}",
-            total_daily_budget=budget,
-            shifts=shifts,
-            expected_daily_revenue_current=round(current_revenue, 2),
-            expected_daily_revenue_optimal=round(allocation.expected_daily_revenue, 2),
-            expected_daily_uplift=round(uplift, 2),
-            source=params.get("source", "fitted MMM parameters"),
+            **data,
         )
 
 
