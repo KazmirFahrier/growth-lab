@@ -7,6 +7,7 @@ All tests are self-contained and deterministic (fixed seed).
 from __future__ import annotations
 
 import json
+import shutil
 import tempfile
 from collections.abc import Iterator
 from datetime import datetime, timezone
@@ -245,16 +246,43 @@ class TestMonitoring:
         assert "Too few rows" in report.warning
 
     def test_monitoring_job_runs_on_the_trained_model(self, db_path: Path, tmp_path: Path) -> None:
-        from growth_lab.monitor.job import run_churn_monitor
+        from growth_lab.monitor.job import CALENDAR_FEATURES, run_churn_monitor
 
         report = run_churn_monitor(db_path, _train_into(db_path, tmp_path))
         assert report["n_current"] >= 1000
         assert report["problems"] == []
-        assert set(report["drift_scores"]) == set(ALL_FEATURE_NAMES) - {"signup_month"}
+        assert set(report["drift_scores"]) == set(ALL_FEATURE_NAMES) - set(CALENDAR_FEATURES)
 
         old = datetime(2030, 1, 1, tzinfo=timezone.utc)
         stale = run_churn_monitor(db_path, tmp_path, max_age_hours=48, reference_time=old)
         assert any("old" in p or "stale" in p.lower() for p in stale["problems"])
+
+    def test_monitoring_job_stays_quiet_on_an_unchanged_business(
+        self, db_path: Path, tmp_path: Path
+    ) -> None:
+        """Run the job as it would have run on each of the last ten days. The
+        simulated business never changes, so every alarm would be a false one."""
+        from growth_lab.monitor.job import run_churn_monitor
+
+        models = _train_into(db_path, tmp_path)
+        past = tmp_path / "past.duckdb"
+        shutil.copy(db_path, past)
+        alarms: dict[int, list[str]] = {}
+        for days_ago in range(1, 11):
+            with duckdb.connect(str(past)) as con:
+                row = con.execute("SELECT MAX(date) FROM raw.ad_spend_daily").fetchone()
+                assert row is not None
+                for table, column in (
+                    ("ad_spend_daily", "date"),
+                    ("signups", "signup_date"),
+                    ("transactions", "txn_date"),
+                ):
+                    con.execute(f"DELETE FROM raw.{table} WHERE {column} >= ?", [row[0]])
+            report = run_churn_monitor(past, models)
+            assert report["n_current"] >= 1000
+            if report["problems"]:
+                alarms[days_ago] = report["problems"]
+        assert alarms == {}
 
     def test_calibration_monitor(self) -> None:
         from growth_lab.monitor.calibration import CalibrationMonitor

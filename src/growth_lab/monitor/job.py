@@ -25,8 +25,9 @@ from growth_lab.monitor.calibration import CalibrationMonitor
 from growth_lab.monitor.drift import DriftMonitor
 from growth_lab.monitor.health import HealthMonitor
 
-# Newer customers signed up in later months. That is the calendar, not drift.
-CALENDAR_FEATURES = ("signup_month",)
+# Newer customers signed up in later months, and a window that is not a whole
+# number of weeks holds some weekdays more often. That is the calendar, not drift.
+CALENDAR_FEATURES = ("signup_month", "signup_dow")
 REFERENCE_SHARE = 0.8  # same split as training: the newest 20% are the check
 
 
