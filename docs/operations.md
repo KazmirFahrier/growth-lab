@@ -92,7 +92,10 @@ has the request ID and the traceback in its `exception` field.
 `growth-lab-monitor --db <warehouse> --models <model directory>` checks the
 churn model itself: feature drift and prediction drift of the newest customers
 against the training period, calibration on customers whose outcome is known,
-and with `--max-age-hours` the age of the data. It prints one JSON report and
+and with `--max-age-hours` the age of the data. "Newest" means the last fifth
+of the customers whose 90 days are complete, so a change shows up here about
+three months after those customers signed up. The signup weekday and month are
+left out, because they follow the calendar. The job prints one JSON report and
 exits with code `1` when something needs attention. Run it daily from the
 scheduler that rebuilds the warehouse. It gives no drift verdict on fewer than
 1,000 customers, because small samples differ by chance. It needs the
