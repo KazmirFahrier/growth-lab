@@ -7,6 +7,9 @@ Temporal split strategy:
   * Observation window: days [0, cutoff) from each user's signup
   * Prediction window: days [cutoff, cutoff + horizon) from signup
   * Label = 1 if zero transactions in the prediction window (= churned)
+  * Population: customers who paid their most recent bill before the cutoff.
+    Somebody who already missed a bill has already left. Scoring them would
+    raise the AUC without helping anybody keep a customer.
   * Rows ordered by signup_date so a simple row split = temporal split.
 """
 
@@ -22,9 +25,12 @@ import numpy as np
 import numpy.typing as npt
 import pandas as pd
 
-# Default temporal split: 120 days observation, 30-day churn horizon.
-DEFAULT_CUTOFF_DAYS = 120
+# The one place that sets the windows: 60 days observation, 30-day churn
+# horizon. The training command, the container and CI all use these values,
+# and the model card records what a model was trained with.
+DEFAULT_CUTOFF_DAYS = 60
 DEFAULT_HORIZON_DAYS = 30
+BILLING_PERIOD_DAYS = 30
 
 # Where the canonical feature list is saved for the serving bundle.
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -37,7 +43,6 @@ CHANNEL_LEVELS = ["display", "organic", "search", "social", "video"]
 PLAN_LEVELS = ["basic", "pro"]
 
 NUMERIC_FEATURES = [
-    "tenure_days",
     "txn_count_obs",
     "total_spend_obs",
     "avg_txn_amount_obs",
@@ -75,6 +80,7 @@ class TrainingSet:
     horizon_days: int
     n_users: int
     churn_rate: float
+    n_inactive_excluded: int = 0
 
 
 def build_training_set(
@@ -86,8 +92,9 @@ def build_training_set(
 
     For every subscribed user, computes features from the observation window
     [signup, signup + cutoff_days) and labels from [signup + cutoff_days,
-    signup + cutoff_days + horizon_days). Users with insufficient history
-    are excluded. Rows are ordered by signup_date for temporal splitting.
+    signup + cutoff_days + horizon_days). Users with insufficient history and
+    users who had already stopped paying at the cutoff are excluded. Rows are
+    ordered by signup_date for temporal splitting.
     """
     if cutoff_days <= 0 or horizon_days <= 0:
         raise ValueError("cutoff_days and horizon_days must be positive")
@@ -166,7 +173,7 @@ def build_training_set(
           COALESCE(o.txn_count_obs, 0) AS txn_count_obs,
           o.total_spend_obs,
           o.avg_txn_amount_obs,
-          COALESCE(o.last_txn_day_obs, 0) AS last_txn_day_obs,
+          o.last_txn_day_obs,
           o.had_fraud_obs,
           l.churned
         FROM eligible e
@@ -181,14 +188,15 @@ def build_training_set(
     if len(raw) == 0:
         raise RuntimeError("build_training_set: zero eligible users (check DB path / horizon)")
 
+    # ── population: still active at the cutoff ───────────────────────────
+    active = (cutoff_days - raw["last_txn_day_obs"]) <= BILLING_PERIOD_DAYS
+    df = raw[active.fillna(False)].reset_index(drop=True)
+    if len(df) == 0:
+        raise RuntimeError("build_training_set: no customer is still active at the cutoff")
+
     # ── feature engineering (Python-side, post-SQL) ──────────────────────
-    df = raw.copy()
-
-    # Tenure at the observation cutoff (not a hardcoded endpoint date).
-    df["tenure_days"] = cutoff_days
-
-    # Recency: days since last transaction (capped at cutoff)
-    df["days_since_last_txn"] = cutoff_days - df["last_txn_day_obs"].clip(0)
+    # Recency: days since last transaction
+    df["days_since_last_txn"] = (cutoff_days - df["last_txn_day_obs"]).astype(int)
 
     # Transaction frequency (txns per 30-day month in observation window)
     months_obs = cutoff_days / 30.0
@@ -230,4 +238,5 @@ def build_training_set(
         horizon_days=horizon_days,
         n_users=len(df),
         churn_rate=churn_rate,
+        n_inactive_excluded=len(raw) - len(df),
     )

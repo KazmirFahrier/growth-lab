@@ -23,11 +23,11 @@ REQUEST = {
     "user_id": 42,
     "channel": "search",
     "plan": "pro",
-    "tenure_days": 120,
-    "txn_count_obs": 4,
-    "total_spend_obs": 79.96,
+    "tenure_days": 60,
+    "txn_count_obs": 2,
+    "total_spend_obs": 39.98,
     "avg_txn_amount_obs": 19.99,
-    "days_since_last_txn": 15,
+    "days_since_last_txn": 30,
     "txn_freq_monthly": 1.0,
     "had_fraud_obs": 0,
     "signup_dow": 2,
@@ -40,8 +40,9 @@ def artifacts(tmp_path: Path) -> tuple[Path, Path, Path]:
     model_path = tmp_path / "churn_model.joblib"
     names_path = tmp_path / "feature_names.json"
     card_path = tmp_path / "model_card.json"
+    width = len(ALL_FEATURE_NAMES)
     features = pd.DataFrame(
-        np.vstack([np.zeros(16), np.ones(16), np.full(16, 0.25), np.full(16, 0.75)]),
+        np.vstack([np.zeros(width), np.ones(width), np.full(width, 0.25), np.full(width, 0.75)]),
         columns=ALL_FEATURE_NAMES,
     )
     labels = np.array([0, 1, 0, 1])
@@ -54,6 +55,8 @@ def artifacts(tmp_path: Path) -> tuple[Path, Path, Path]:
             {
                 "model_version": "1.0.0",
                 "training_date": "2026-08-01T00:00:00+00:00",
+                "cutoff_days": 60,
+                "horizon_days": 30,
                 "n_users": 4,
                 "churn_rate": 0.5,
                 "best_model": "logistic",
@@ -61,6 +64,7 @@ def artifacts(tmp_path: Path) -> tuple[Path, Path, Path]:
                 "final_test_auc": 1.0,
                 "selection_method": "temporal_cross_validation",
                 "selection_metric": "roc_auc",
+                "selection_rule": "simplest_within_one_standard_error",
                 "selection_folds": 3,
                 "selection_cv_mean_auc": 0.9,
                 "selection_cv_std_auc": 0.04082482904638629,
@@ -113,6 +117,36 @@ def test_schema_rejects_unknown_categories_and_fields(client: TestClient) -> Non
     assert client.post("/predict", headers={"X-API-Key": API_KEY}, json=extra).status_code == 422
 
 
+def test_schema_rejects_fields_that_contradict_each_other(client: TestClient) -> None:
+    """A wrong feature calculation in the calling system must not turn into a
+    score that looks fine."""
+    contradictions = (
+        {"total_spend_obs": 400.0},
+        {"txn_freq_monthly": 6.0},
+        {"days_since_last_txn": 61},
+        {"txn_count_obs": 0, "txn_freq_monthly": 0.0},
+    )
+    for change in contradictions:
+        body = {**REQUEST, **change}
+        response = client.post("/predict", headers={"X-API-Key": API_KEY}, json=body)
+        assert response.status_code == 422, change
+
+
+def test_customers_outside_the_training_population_are_refused(client: TestClient) -> None:
+    other_age = {**REQUEST, "tenure_days": 120, "txn_count_obs": 4, "total_spend_obs": 79.96}
+    already_left = {
+        **REQUEST,
+        "txn_count_obs": 1,
+        "total_spend_obs": 19.99,
+        "txn_freq_monthly": 0.5,
+        "days_since_last_txn": 59,
+    }
+    for body, reason in ((other_age, "60 days after"), (already_left, "already left")):
+        response = client.post("/predict", headers={"X-API-Key": API_KEY}, json=body)
+        assert response.status_code == 422
+        assert reason in response.json()["detail"]
+
+
 def test_model_metadata_and_metrics_are_protected(client: TestClient) -> None:
     assert client.get("/model").status_code == 401
     metadata = client.get("/model", headers={"X-API-Key": API_KEY})
@@ -156,6 +190,24 @@ def test_model_card_requires_selection_evidence(artifacts: tuple[Path, Path, Pat
     card = json.loads(artifacts[2].read_text())
     del card["candidate_cv_auc"]
     artifacts[2].write_text(json.dumps(card))
+    app = create_app(
+        Settings(environment="test"),
+        model_path=artifacts[0],
+        feature_names_path=artifacts[1],
+        model_card_path=artifacts[2],
+    )
+    with TestClient(app) as local:
+        assert local.get("/ready").status_code == 503
+
+
+@pytest.mark.parametrize(
+    "change",
+    [{"cutoff_days": None}, {"cutoff_days": "60"}, {"selection_rule": "highest_mean"}],
+)
+def test_model_card_requires_its_window_and_rule(
+    artifacts: tuple[Path, Path, Path], change: dict[str, object]
+) -> None:
+    artifacts[2].write_text(json.dumps(json.loads(artifacts[2].read_text()) | change))
     app = create_app(
         Settings(environment="test"),
         model_path=artifacts[0],

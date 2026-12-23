@@ -2,6 +2,9 @@
 
 Compares current prediction request distributions against a stored reference
 to detect feature and prediction drift with bounded empirical CDF checks.
+Small samples differ by chance: at the default threshold, 100 rows would flag
+about one unchanged feature in seven. The monitor therefore gives no verdict
+below `min_rows`.
 """
 
 from __future__ import annotations
@@ -12,6 +15,8 @@ from datetime import datetime, timezone
 import numpy as np
 import numpy.typing as npt
 import pandas as pd
+
+from growth_lab.risk.drift import population_stability_index
 
 FloatArray = npt.NDArray[np.float64]
 
@@ -26,6 +31,7 @@ class DriftReport:
     features_drifted: list[str] = field(default_factory=list)
     drift_scores: dict[str, float] = field(default_factory=dict)
     prediction_drift_detected: bool = False
+    prediction_psi: float | None = None
     warning: str = ""
 
     @property
@@ -36,17 +42,25 @@ class DriftReport:
 class DriftMonitor:
     """Track data drift between a reference distribution and live predictions."""
 
-    def __init__(self, drift_threshold: float = 0.1):
+    def __init__(self, drift_threshold: float = 0.1, min_rows: int = 1000):
         if not 0.0 < drift_threshold < 1.0:
             raise ValueError("drift_threshold must be between zero and one")
+        if min_rows < 10:
+            raise ValueError("min_rows must be at least ten")
         self._reference: pd.DataFrame | None = None
+        self._reference_scores: FloatArray | None = None
         self._threshold = drift_threshold
+        self._min_rows = min_rows
 
-    def set_reference(self, df: pd.DataFrame) -> None:
-        """Store the reference distribution (typically training data)."""
+    def set_reference(self, df: pd.DataFrame, prediction_scores: FloatArray | None = None) -> None:
+        """Store the reference distribution (typically training data) and the
+        scores the model gave to it."""
         if df.empty:
             raise ValueError("reference data must not be empty")
+        if prediction_scores is not None and len(prediction_scores) != len(df):
+            raise ValueError("reference data and scores must have equal length")
         self._reference = df.copy()
+        self._reference_scores = prediction_scores
 
     def check(
         self, current: pd.DataFrame, prediction_scores: FloatArray | None = None
@@ -55,7 +69,8 @@ class DriftMonitor:
 
         Uses per-feature KS-like statistic: maximum absolute difference in
         empirical CDFs normalized to [0,1]. Features exceeding the threshold
-        are flagged as drifted.
+        are flagged as drifted. Predictions are compared with the scores of
+        the reference data through the population stability index.
         """
         now = datetime.now(timezone.utc)
         if self._reference is None:
@@ -64,6 +79,15 @@ class DriftMonitor:
                 n_current=len(current),
                 n_reference=0,
                 warning="No reference distribution set; call set_reference() first.",
+            )
+
+        smaller = min(len(current), len(self._reference))
+        if smaller < self._min_rows:
+            return DriftReport(
+                checked_at=now,
+                n_current=len(current),
+                n_reference=len(self._reference),
+                warning=f"Too few rows for a drift check: {smaller} of {self._min_rows}.",
             )
 
         numeric_cols = current.select_dtypes(include=[np.number]).columns
@@ -86,11 +110,11 @@ class DriftMonitor:
             if ks > self._threshold:
                 drifted.append(col)
 
+        psi: float | None = None
         pred_drift = False
-        if prediction_scores is not None and len(prediction_scores) > 0:
-            # Simple check: is mean prediction significantly different?
-            # (This is a placeholder — production would use a proper statistical test)
-            pred_drift = bool(np.mean(prediction_scores) > 0.7 or np.mean(prediction_scores) < 0.1)
+        if prediction_scores is not None and self._reference_scores is not None:
+            comparison = population_stability_index(self._reference_scores, prediction_scores)
+            psi, pred_drift = comparison.psi, comparison.status == "alarm"
 
         return DriftReport(
             checked_at=now,
@@ -99,6 +123,7 @@ class DriftMonitor:
             features_drifted=drifted,
             drift_scores=scores,
             prediction_drift_detected=pred_drift,
+            prediction_psi=psi,
         )
 
 
