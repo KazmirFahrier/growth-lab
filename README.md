@@ -3,10 +3,12 @@
 Decision science with a checkable ground truth.
 
 Every dataset here is produced by a simulator of **Meridian**, a fictional
-subscription business, whose data-generating process is fully specified in
-[`truth.yaml`](truth.yaml). That makes every claim in this repo falsifiable:
-causal estimates, marketing measurement, and forecasts (Phases 1–5) are scored
-against parameters the estimators are structurally barred from reading —
+subscription business. The warehouse (ads, signups, transactions) follows
+[`truth.yaml`](truth.yaml). The causal, media mix, attribution, forecasting and
+fraud studies use separate scenarios, whose true values are written in
+[`scenarios.py`](src/growth_lab/simulator/scenarios.py). That makes every claim
+in this repo falsifiable: estimates are scored against parameters the
+estimators are structurally barred from reading —
 `tests/test_no_truth_leak.py` enforces the seal.
 
 Companion project: [campaign-copilot](https://github.com/KazmirFahrier/campaign-copilot) — the AI-agent side
@@ -45,12 +47,16 @@ daily ratios is unrepresentable. Unknown metrics raise, they don't default.
 **Causal estimators must refuse broken data.** `causal/` implements DiD,
 sharp RDD, IPW, 2SLS, and a T-learner from first principles (the only deps
 are numpy and pandas), each behind a mandatory diagnostic: parallel-trends
-placebo, density continuity at the cutoff, overlap and post-weighting
+placebo, density continuity at the cutoff (a McCrary-style fit that allows a sloping
+density, so it also works on millions of rows), overlap and post-weighting
 balance, first-stage F. When an assumption fails, the estimator raises
 `AssumptionViolation` instead of returning a number. The recovery gate in
 `tests/test_causal_recovery.py` requires all three legs per scenario: the
 naive answer is provably biased, the causal answer lands on the sealed
-truth, and the assumption-violating variant is refused. See it yourself:
+truth, and the assumption-violating variant is refused. A placebo that passes
+is weak evidence, so each DiD result also says how steep a hidden trend would
+have to be to overturn it, and `event_study` shows the gap window by window.
+See it yourself:
 
 ```
 $ python -m growth_lab causal-report
@@ -65,28 +71,38 @@ price change     2SLS         +1.3184   -0.4022   -0.4000
 **Marketing measurement is scored against truth, including its blind spots.**
 `marketing/` implements MMM (geometric adstock + saturation, fit by
 coordinate descent with exact OLS conditioning, moving-block bootstrap
-intervals), three attribution models (last-touch, linear, Markov removal
+intervals that refit the curve shapes in every round), three attribution models (last-touch, linear, Markov removal
 effect), censored-geometric subscription LTV, and a water-filling budget
-optimizer whose optimality is verified against brute force. The recovery
+optimizer whose optimality is verified against brute force. A plan chosen on
+estimated curves always promises too much, so the planner compares plans at
+the same total and takes its own optimism, measured on the bootstrap rounds,
+off the claim. The recovery
 gate demands MMM ROAS within 20% of truth on a DGP with go-dark windows,
 and — the honest headline — proves that *no* attribution model measures
 incrementality: all three over-credit the retargeting channel that harvests
-users already about to convert, with last-touch off by more than 3x.
+users already about to convert. Last-touch gives it 1,459 conversions where it
+caused 20. A second blind spot is tested as well: when spend follows a demand
+signal that is not in the data (`mmm_market(demand_driven=True)`), the MMM
+still fits well and reports too much return. Only an experiment can fix that.
 
 **Forecasts must beat "same day last week" or fail CI.** `forecasting/`
 implements Holt-Winters and a from-scratch gradient-boosted-stumps
 forecaster behind a rolling-origin backtest harness that owns the train/test
 boundary (a spy-model test proves nothing ever sees past its fold's origin).
-MASE is computed against seasonal-naive on identical folds; MASE >= 1 fails
-the build — models must earn their complexity. Quantile paths (P10/P50/P90)
-are scored with pinball loss, and bottom-up hierarchical forecasts are
-coherence-checked.
+The score is the relative MAE, the model's error over the seasonal-naive error
+on identical folds (not the textbook MASE, which divides by the error on the
+training data). 1 or more fails the build — models must earn their complexity.
+Quantile paths (P10/P50/P90) take their width from forecasts the model would
+have made earlier, are scored with pinball loss, and must hold most of the
+actuals. Bottom-up hierarchical forecasts are coherence-checked.
 
 **Risk models are deployment-gated on calibration, not just AUC.** `risk/`
-has a robust MAD-residual anomaly detector and a from-scratch isolation
-forest, both scored against injected shocks (precision and recall >= 0.8);
-a fraud model gated on ECE < 0.02 with reliability curves and Brier score;
-a cost-optimal threshold that must land on the analytic c_fp/(c_fp+c_fn)
+has a robust MAD-residual anomaly detector (precision and recall >= 0.8 on
+injected shocks) and a from-scratch isolation forest, which is told how many
+days to flag and must find at least 70% of them;
+a fraud model whose probabilities must be right relative to the 3% base rate
+(calibration error at most a quarter of it) and beat always predicting that
+rate; a cost-optimal threshold that must land on the analytic c_fp/(c_fp+c_fn)
 optimum; and a PSI drift monitor verified in both directions — silent on a
 fresh sample of the same population, alarming on a shifted regime.
 
@@ -119,11 +135,19 @@ calculator).
 detection, two-proportion and Welch tests, CUPED variance reduction,
 Lan-DeMets O'Brien-Fleming sequential boundaries (computed by numerical
 density propagation, validated against published tables), non-inferiority
-guardrails, and an automated readout with explicit launch/no-launch rules.
+guardrails, and an automated readout with explicit launch/no-launch rules. The
+readout never launches before the planned sample is reached, because launching
+on the first significant look would raise false launches from 2.5% to about 7%
+over five looks.
 `tests/test_experiment_calibration.py` is the Monte Carlo gate: A/A
 false-positive rates must sit within sampling error of alpha, designs sized
 for 80% power must deliver it, naive peeking must reproduce the known FPR
 inflation, and the sequential boundaries must cure it — or CI fails.
+
+**One seed can be lucky.** The gates in CI score one fixed seed each, which
+keeps them fast and repeatable. `tests/test_many_seeds.py` repeats the claims
+over many fresh seeds every night: how often intervals hold the truth, how
+often the gates refuse sound data, how often the forecast beats the baseline.
 
 ## Layout
 
@@ -163,6 +187,9 @@ python -m growth_lab causal-report  # naive vs causal vs truth table
 python -m growth_lab weekly-review  # provenance-tracked memo (md + pptx)
 python -m growth_lab export-mmm     # MMM params artifact for the agent bridge
 pytest                              # all gates: calibration, recovery, provenance
+pytest -m nightly                   # the same claims over many seeds (several minutes)
+growth-lab-train                    # churn model + model card
+growth-lab-monitor                  # drift, calibration, freshness of the churn model
 ruff check . && mypy               # style + strict types
 ```
 
@@ -189,9 +216,17 @@ curl -H "X-API-Key: $GROWTH_LAB_API_KEY" http://127.0.0.1:8001/model
 Both images run as an unprivileged user with a read only filesystem, all Linux
 capabilities removed, a process limit, and explicit CPU and memory limits. The
 churn image contains a versioned model built from the sealed warehouse with a
-temporal observation and prediction split. Candidate models are selected using
-temporal cross validation within the development period. Only that selected
-model is then evaluated on the untouched final holdout. Prediction, model
+temporal observation and prediction split, and no customer data. Neither image
+contains the simulator, dbt or MLflow. Candidate models are selected using
+temporal cross validation within the development period. A more complex model
+only wins if it beats the simpler ones by more than the noise between folds.
+Only the selected model is then evaluated on the untouched final holdout.
+
+The churn model scores customers who are still paying 60 days after signup. In
+this simulator their churn depends on the plan and on nothing else, so the
+honest AUC is about 0.57 and one churn rate per plan is the model that wins.
+An earlier version reached 0.78 by including customers who had already left.
+Prediction, model
 metadata, and metrics routes require the same API key as the analytics service.
 See [`docs/operations.md`](docs/operations.md) for configuration, deployment,
 monitoring, rollback, and incident procedures.
